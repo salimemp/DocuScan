@@ -1,0 +1,18 @@
+# Staging-only web container. Production Cloudflare workflow is unchanged.
+FROM node:20-bookworm-slim AS build
+WORKDIR /app
+ENV CI=true EXPO_NO_TELEMETRY=1
+COPY package.json yarn.lock ./
+RUN yarn install --frozen-lockfile --production=false --ignore-scripts --non-interactive --registry https://registry.npmjs.org
+COPY . .
+ARG EXPO_PUBLIC_BACKEND_URL
+ARG EXPO_PUBLIC_SITE_URL
+# Never bundle the live API in this isolated staging build.
+RUN test "$EXPO_PUBLIC_BACKEND_URL" = "http://staging-api.railway.internal:8080" \
+    && test "$EXPO_PUBLIC_SITE_URL" = "http://staging-frontend.railway.internal:8080" \
+    && npx --no-install expo export -p web --output-dir dist
+
+FROM nginx:stable-alpine
+COPY nginx.staging.conf /etc/nginx/conf.d/default.conf
+COPY --from=build /app/dist/ /usr/share/nginx/html/
+EXPOSE 8080

@@ -1,0 +1,9 @@
+node_modules
+dist
+.expo
+.metro-cache
+.env
+.env.*
+.git
+playwright-report
+test-results
