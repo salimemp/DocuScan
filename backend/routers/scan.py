@@ -5,12 +5,16 @@ Endpoints extracted from server.py.
 """
 from __future__ import annotations
 
+import asyncio
+import base64
+import io
 import json
 import logging
 import os
 import re
 import sys
 import uuid
+from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
 # See routers/ai.py for the rationale behind this local stub. The
