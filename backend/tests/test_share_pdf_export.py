@@ -4,7 +4,8 @@ import base64
 import requests
 import pytest
 
-BASE_URL = os.environ.get("EXPO_PUBLIC_BACKEND_URL", "https://help-faq-test.preview.emergentagent.com").rstrip("/")
+BASE_URL = os.environ.get('DOCSCAN_LIVE_TEST_URL', '').rstrip('/')
+pytestmark = pytest.mark.skipif(not BASE_URL, reason='Live API tests require an explicitly configured DOCSCAN_LIVE_TEST_URL')
 
 
 @pytest.fixture(scope="module")
@@ -48,3 +49,4 @@ class TestDocumentList:
         payload = r.json()
         assert "documents" in payload
         assert isinstance(payload["documents"], list)
+

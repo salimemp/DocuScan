@@ -1,5 +1,9 @@
+import AccountStorage from '../services/AccountStorage';
+import { clearDocumentUnlocks } from '../utils/apiTransport';
+import offlineSync from '../services/OfflineSyncService';
 import React, { createContext, useContext, useState, useEffect, useCallback, ReactNode, useRef } from 'react';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import AsyncStorage from '../services/CredentialStorage';
+import { Platform } from 'react-native';
 import { getErrorMessage } from '../utils/errorHelpers';
 
 const BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL ?? '';
@@ -27,6 +31,7 @@ interface AuthContextType {
   login: (email: string, password: string) => Promise<{ success: boolean; requires_2fa?: boolean; error?: string }>;
   register: (email: string, password: string, name: string, turnstileToken?: string) => Promise<{ success: boolean; error?: string }>;
   logout: () => Promise<void>;
+  acceptSession: (session: { access_token: string; refresh_token?: string; user: User }) => Promise<void>;
   refreshUser: () => Promise<void>;
   updateUser: (updates: Partial<User>) => void;
 }
@@ -72,7 +77,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
       if (token && userStr) {
         if (isMountedRef.current) {
           setAccessToken(token);
-          setUser(JSON.parse(userStr));
+          // Restore UI identity only after the server validates this session.
         }
         
         // Verify token is still valid
@@ -85,11 +90,14 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
           if (isMountedRef.current) {
             setUser(userData);
           }
+          AccountStorage.bindOwner(userData.user_id);
           await AsyncStorage.setItem(USER_KEY, JSON.stringify(userData));
         } else {
           // Token invalid, try refresh
           await tryRefreshToken();
         }
+      } else {
+        await tryRefreshToken();
       }
     } catch (e) {
       console.log('Error loading auth:', e);
@@ -103,7 +111,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   const tryRefreshToken = async () => {
     try {
       const refreshToken = await AsyncStorage.getItem(REFRESH_TOKEN_KEY);
-      if (!refreshToken) {
+      if (!refreshToken && Platform.OS !== 'web') {
         await clearAuth();
         return;
       }
@@ -117,7 +125,12 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
       if (res.ok) {
         const data = await res.json();
         await saveAuth(data.access_token, data.refresh_token);
-        await refreshUser();
+        const me = await fetch(BACKEND_URL + '/api/auth/me', { headers: { Authorization: 'Bearer ' + data.access_token } });
+        if (!me.ok) throw new Error('Unable to restore session');
+        const restored = await me.json();
+        AccountStorage.bindOwner(restored.user_id);
+        setUser(restored);
+        await AsyncStorage.setItem(USER_KEY, JSON.stringify(restored));
       } else {
         await clearAuth();
       }
@@ -132,10 +145,21 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     await AsyncStorage.setItem(REFRESH_TOKEN_KEY, refresh);
   };
 
+  const acceptSession = async (session: { access_token: string; refresh_token?: string; user: User }) => {
+    if (!session.access_token || !session.user?.user_id) throw new Error('Invalid session');
+    await saveAuth(session.access_token, session.refresh_token ?? '');
+    AccountStorage.bindOwner(session.user.user_id);
+    setUser(session.user);
+    await AsyncStorage.setItem(USER_KEY, JSON.stringify(session.user));
+  };
+
   const clearAuth = async () => {
+    await offlineSync.clearOfflineData().catch(() => undefined);
+    AccountStorage.bindOwner(null);
+    clearDocumentUnlocks();
     setUser(null);
     setAccessToken(null);
-    await AsyncStorage.multiRemove([AUTH_TOKEN_KEY, REFRESH_TOKEN_KEY, USER_KEY]);
+    await AsyncStorage.multiRemove([AUTH_TOKEN_KEY, REFRESH_TOKEN_KEY, USER_KEY, '@DocScanPro:2faToken']);
   };
 
   const login = async (email: string, password: string): Promise<{ success: boolean; requires_2fa?: boolean; error?: string }> => {
@@ -159,6 +183,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
       }
 
       await saveAuth(data.access_token, data.refresh_token);
+      AccountStorage.bindOwner(data.user.user_id);
       setUser(data.user);
       await AsyncStorage.setItem(USER_KEY, JSON.stringify(data.user));
 
@@ -188,6 +213,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
       }
 
       await saveAuth(data.access_token, data.refresh_token);
+      AccountStorage.bindOwner(data.user.user_id);
       setUser(data.user);
       await AsyncStorage.setItem(USER_KEY, JSON.stringify(data.user));
 
@@ -248,6 +274,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
         register,
         logout,
         refreshUser,
+        acceptSession,
         updateUser,
       }}
     >
@@ -257,3 +284,4 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
 };
 
 export default AuthContext;
+

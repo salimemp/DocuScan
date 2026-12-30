@@ -3,7 +3,8 @@ import pytest
 import requests
 import os
 
-BASE_URL = os.environ.get('EXPO_PUBLIC_BACKEND_URL', '').rstrip('/')
+BASE_URL = os.environ.get('DOCSCAN_LIVE_TEST_URL', '').rstrip('/')
+pytestmark = pytest.mark.skipif(not BASE_URL, reason='Live API tests require an explicitly configured DOCSCAN_LIVE_TEST_URL')
 
 @pytest.fixture
 def client():
@@ -104,3 +105,4 @@ class TestScanEndpoint:
         })
         # Should return 422 or 500 (AI error), NOT 404
         assert r.status_code != 404
+

@@ -16,14 +16,10 @@ from typing import Dict, List, Optional
 # See routers/ai.py for the rationale behind this local stub. The
 # emergentintegrations package was never on PyPI; the stub preserves
 # the import surface so the rest of the app boots.
-_STUB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "local_stubs")
-if _STUB_DIR not in sys.path:
-    sys.path.insert(0, _STUB_DIR)
-
-from emergentintegrations.llm.chat import ImageContent, LlmChat, UserMessage  # noqa: E402
+from llm_client import ImageContent, LlmChat, UserMessage
 from fastapi import APIRouter, HTTPException
 
-from db import db
+from ownership import owned_db as db
 from helpers import (
     AI_ASSISTANT_PROMPT,
     SYSTEM_PROMPT,
@@ -79,6 +75,8 @@ async def scan_document(request: ScanRequest):
         return result
     except HTTPException:
         raise
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Scan error: {e}")
         raise HTTPException(500, f"AI analysis failed: {str(e)}")
@@ -90,24 +88,26 @@ async def scan_document(request: ScanRequest):
 async def process_image(request: ImageProcessRequest):
     """Process image with various operations"""
     try:
-        img = b64_to_cv2(request.image)
+        img = await asyncio.to_thread(b64_to_cv2, request.image)
         
         for op in request.operations:
             if op == 'straighten':
-                img = straighten_document(img)
+                img = await asyncio.to_thread(straighten_document, img)
             elif op == 'enhance':
-                img = enhance_document(img)
+                img = await asyncio.to_thread(enhance_document, img)
         
-        result_b64 = cv2_to_b64(img)
+        result_b64 = await asyncio.to_thread(cv2_to_b64, img)
         
         edges = []
         if 'detect_edges' in request.operations:
-            edges = detect_document_edges(img)
+            edges = await asyncio.to_thread(detect_document_edges, img)
         
         return {
             "image": result_b64,
             "edges": edges
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Image processing error: {e}")
         raise HTTPException(500, f"Image processing failed: {str(e)}")
@@ -118,9 +118,11 @@ async def process_image(request: ImageProcessRequest):
 async def perspective_transform(image: str, points: List[List[float]]):
     """Apply perspective transform to flatten document"""
     try:
-        img = b64_to_cv2(image)
+        img = await asyncio.to_thread(b64_to_cv2, image)
         transformed = apply_perspective_transform(img, points)
-        return {"image": cv2_to_b64(transformed)}
+        return {"image": await asyncio.to_thread(cv2_to_b64, transformed)}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(500, f"Transform failed: {str(e)}")
 
@@ -130,9 +132,11 @@ async def perspective_transform(image: str, points: List[List[float]]):
 async def add_watermark_route(request: WatermarkRequest):
     """Add watermark to image"""
     try:
-        img = b64_to_pil(request.image)
+        img = await asyncio.to_thread(b64_to_pil, request.image)
         result = add_watermark(img, request.text, request.opacity)
         return {"image": pil_to_b64(result.convert('RGB'))}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(500, f"Watermark failed: {str(e)}")
 
@@ -142,9 +146,11 @@ async def add_watermark_route(request: WatermarkRequest):
 async def add_blur_route(request: BlurRequest):
     """Blur a region of the image"""
     try:
-        img = b64_to_pil(request.image)
+        img = await asyncio.to_thread(b64_to_pil, request.image)
         result = add_blur_region(img, request.x, request.y, request.width, request.height, request.intensity)
-        return {"image": pil_to_b64(result)}
+        return {"image": await asyncio.to_thread(pil_to_b64, result)}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(500, f"Blur failed: {str(e)}")
 
@@ -175,6 +181,8 @@ async def ai_assistant(request: AIAssistantRequest):
         response = await chat.send_message(UserMessage(text=full_message))
         
         return {"response": response}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"AI Assistant error: {e}")
         raise HTTPException(500, f"AI Assistant failed: {str(e)}")
@@ -192,7 +200,7 @@ async def recognize_text(image: str = "", region: Optional[Dict[str, int]] = Non
         
         # If region specified, crop the image
         if region:
-            pil_img = b64_to_pil(image)
+            pil_img = await asyncio.to_thread(b64_to_pil, image)
             cropped = pil_img.crop((region['x'], region['y'], region['x'] + region['width'], region['y'] + region['height']))
             buf = io.BytesIO()
             cropped.save(buf, format='JPEG', quality=90)
@@ -210,6 +218,8 @@ async def recognize_text(image: str = "", region: Optional[Dict[str, int]] = Non
         ))
         
         return {"text": response}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(500, f"Text recognition failed: {str(e)}")
 
@@ -258,6 +268,8 @@ async def measure(request: MeasurementRequest):
             return {"error": "Need at least 3 points for area calculation"}
         
         return {"error": f"Unknown mode: {request.mode}"}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(500, f"Measurement failed: {str(e)}")
 
@@ -303,6 +315,12 @@ async def batch_scan_documents(request: BatchScanRequest):
             doc_id = str(uuid.uuid4())
             doc = {
                 "_id": doc_id,
+                "id": doc_id,
+                "created_at": datetime.now(timezone.utc),
+                "document_type": "general_document",
+                "detected_language": "Unknown",
+                "pages_count": 1,
+                "confidence": 0.0,
                 "title": f"{request.title_prefix} - Page {i + 1}",
                 "raw_text": extracted_text,
                 "formatted_output": extracted_text,
@@ -324,6 +342,8 @@ async def batch_scan_documents(request: BatchScanRequest):
                 "success": True
             })
             
+        except HTTPException:
+            raise
         except Exception as e:
             results.append({
                 "page": i + 1,
@@ -340,5 +360,6 @@ async def batch_scan_documents(request: BatchScanRequest):
 
 
 # ── Advanced Search/Filter Endpoint ────────────────────────────────────────────────
+
 
 

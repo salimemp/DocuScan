@@ -1,3 +1,4 @@
+from html import escape
 """Document export generators.
 
 These pure functions take a document dict (as stored in MongoDB) and return
@@ -10,7 +11,6 @@ can shrink and so that we can independently unit-test each generator.
 
 The `safe_latin` helper used by several generators also lives here.
 """
-from __future__ import annotations
 
 import io
 import json
@@ -58,24 +58,25 @@ def generate_pdf(doc: dict) -> bytes:
     }
     type_label = TYPE_LABELS.get(doc.get("document_type", ""), "DOCUMENT")
     pdf = FPDF(orientation="P", unit="mm", format="A4")
+    configure_unicode_pdf(pdf, doc)
     pdf.set_auto_page_break(auto=True, margin=18)
     pdf.add_page()
     pdf.set_fill_color(37, 99, 235)
     pdf.rect(0, 0, 210, 22, "F")
-    pdf.set_font("Helvetica", "B", 12)
+    pdf.set_font("Noto", "B", 12)
     pdf.set_text_color(255, 255, 255)
     pdf.set_xy(10, 6)
     pdf.cell(100, 10, "DocScan Pro", new_x=XPos.RIGHT, new_y=YPos.TOP)
     pdf.set_x(110)
-    pdf.cell(0, 10, safe_latin(type_label), new_x=XPos.LMARGIN, new_y=YPos.NEXT, align="R")
+    pdf.cell(0, 10, unicode_text(type_label), new_x=XPos.LMARGIN, new_y=YPos.NEXT, align="R")
     pdf.set_text_color(30, 30, 30)
     pdf.set_xy(15, 30)
-    pdf.set_font("Helvetica", "B", 18)
-    pdf.multi_cell(180, 10, safe_latin(doc.get("title", "Untitled Document")))
-    pdf.set_font("Helvetica", "", 9)
+    pdf.set_font("Noto", "B", 18)
+    pdf.multi_cell(180, 10, unicode_text(doc.get("title", "Untitled Document")))
+    pdf.set_font("Noto", "", 9)
     pdf.set_text_color(100, 100, 100)
     pdf.ln(2)
-    lang = safe_latin(doc.get("detected_language", "Unknown"))
+    lang = unicode_text(doc.get("detected_language", "Unknown"))
     conf = f"{int(doc.get('confidence', 0) * 100)}%"
     pdf.cell(65, 6, f"Language: {lang}")
     pdf.cell(0, 6, f"Confidence: {conf}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
@@ -84,20 +85,20 @@ def generate_pdf(doc: dict) -> bytes:
     pdf.line(15, y, 195, y)
     pdf.ln(5)
     if doc.get("summary"):
-        pdf.set_font("Helvetica", "I", 10)
+        pdf.set_font("Noto", "I", 10)
         pdf.set_text_color(70, 70, 70)
-        pdf.multi_cell(180, 6, safe_latin(doc["summary"]))
+        pdf.multi_cell(180, 6, unicode_text(doc["summary"]))
         pdf.ln(4)
     if doc.get("formatted_output"):
-        pdf.set_font("Helvetica", "B", 12)
+        pdf.set_font("Noto", "B", 12)
         pdf.set_text_color(37, 99, 235)
         pdf.cell(0, 8, "Extracted Content", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
         pdf.ln(3)
-        pdf.set_font("Courier", "", 8)
+        pdf.set_font("Noto", "", 8)
         pdf.set_text_color(40, 40, 40)
-        for line in doc["formatted_output"].split("\n")[:100]:
+        for line in doc["formatted_output"].split("\n"):
             if line.strip():
-                pdf.multi_cell(180, 5, safe_latin(line))
+                pdf.multi_cell(180, 5, unicode_text(line))
             else:
                 pdf.ln(2)
     return bytes(pdf.output())
@@ -179,7 +180,7 @@ def generate_image_export(doc: dict, fmt: str = "JPEG") -> bytes:
 def generate_xlsx(doc: dict) -> bytes:
     import xlsxwriter
     buf = io.BytesIO()
-    wb = xlsxwriter.Workbook(buf, {"in_memory": True})
+    wb = xlsxwriter.Workbook(buf, {"in_memory": True, "strings_to_formulas": False, "strings_to_urls": False})
 
     title_fmt = wb.add_format({"bold": True, "font_size": 16, "font_color": "#2563EB"})
     header_fmt = wb.add_format({"bold": True, "bg_color": "#2563EB", "font_color": "white", "border": 1})
@@ -225,6 +226,7 @@ def generate_xlsx(doc: dict) -> bytes:
 
 @_register("html")
 def generate_html(doc: dict) -> bytes:
+    doc = escaped_document(doc)
     html = f'''<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -392,7 +394,6 @@ def generate_epub(doc: dict) -> bytes:
     return buf.getvalue()
 
 
-@_register("mobi")
 def generate_mobi(doc: dict) -> bytes:
     """MOBI export — fall back to EPUB since true MOBI needs Amazon's Kindlegen."""
     return generate_epub(doc)
@@ -400,6 +401,7 @@ def generate_mobi(doc: dict) -> bytes:
 
 @_register("svg")
 def generate_svg(doc: dict) -> bytes:
+    doc = escaped_document(doc)
     title = doc.get("title", "Document")[:50]
     doc_type = doc.get("document_type", "document").replace("_", " ").title()
     content_lines = (doc.get("formatted_output", "") or "").split("\n")[:20]
@@ -474,3 +476,42 @@ def generate_export(doc: dict, fmt: str) -> tuple[bytes, str]:
         "webp": "image/webp",
     }.get(fmt_lc, "application/octet-stream")
     return content, content_type
+
+
+def escaped_document(value):
+    if isinstance(value, str):
+        return escape(value, quote=True)
+    if isinstance(value, dict):
+        return {k: escaped_document(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [escaped_document(v) for v in value]
+    return value
+
+
+def unicode_text(value):
+    return str(value or '')
+
+
+def configure_unicode_pdf(pdf, doc):
+    import os
+    from pathlib import Path
+    from fastapi import HTTPException
+    from fontTools.ttLib import TTFont
+    root = Path(os.environ.get('PDF_FONT_DIR', '/usr/share/fonts/truetype/noto'))
+    fonts = [('Noto', '', root / 'NotoSans-Regular.ttf'), ('Noto', 'B', root / 'NotoSans-Bold.ttf'), ('Noto', 'I', root / 'NotoSans-Italic.ttf'),
+             ('NotoArabic', '', root / 'NotoSansArabic-Regular.ttf'), ('NotoDevanagari', '', root / 'NotoSansDevanagari-Regular.ttf')]
+    if any(not path.is_file() for _, _, path in fonts):
+        raise HTTPException(503, 'Unicode PDF fonts are not configured')
+    supported = set()
+    for family, style, path in fonts:
+        pdf.add_font(family, style, str(path))
+        font = TTFont(str(path))
+        supported.update(font.getBestCmap() or {})
+        font.close()
+    text = ' '.join(str(doc.get(key, '')) for key in ('title', 'summary', 'formatted_output', 'detected_language'))
+    if len(text) > 200000:
+        raise HTTPException(413, 'Document is too long for a synchronous PDF export')
+    if any(ord(char) not in supported for char in text if not char.isspace()):
+        raise HTTPException(422, 'The configured PDF fonts do not cover every character in this document')
+    pdf.set_fallback_fonts(['NotoArabic', 'NotoDevanagari'], exact_match=False)
+    pdf.set_text_shaping(use_shaping_engine=True)

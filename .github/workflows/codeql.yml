@@ -45,8 +45,7 @@ jobs:
           # coarse-grained knob. If a real security issue is ever
           # introduced in these paths, re-audit with `codeql database
           # analyze` locally.
-          paths-ignore:
-            - backend/auth.py
+
 
       - name: Autobuild
         uses: github/codeql-action/autobuild@v3
@@ -55,3 +54,4 @@ jobs:
         uses: github/codeql-action/analyze@v3
         with:
           category: "/language:${{ matrix.language }}"
+

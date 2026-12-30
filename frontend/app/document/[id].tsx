@@ -60,7 +60,6 @@ const EXPORT_FORMATS = [
   { id: 'svg', label: 'SVG Vector', icon: 'shapes', ext: '.svg', mime: 'image/svg+xml', category: 'img' },
   // E-books
   { id: 'epub', label: 'EPUB E-book', icon: 'book', ext: '.epub', mime: 'application/epub+zip', category: 'ebook' },
-  { id: 'mobi', label: 'MOBI (Kindle)', icon: 'tablet-landscape', ext: '.mobi', mime: 'application/x-mobipocket-ebook', category: 'ebook' },
 ];
 
 export default function DocumentDetailScreen() {
@@ -160,25 +159,7 @@ export default function DocumentDetailScreen() {
   };
 
   const handleDelete = () => {
-    Alert.alert(
-      'Delete Document',
-      'Are you sure you want to permanently delete this document?',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete',
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              await fetch(`${BACKEND_URL}/api/documents/${id}`, { method: 'DELETE' });
-              router.back();
-            } catch {
-              Alert.alert('Error', 'Failed to delete document');
-            }
-          },
-        },
-      ]
-    );
+    router.push({ pathname: '/delete-data', params: { document_id: String(id) } });
   };
 
   const handleExport = async (format: typeof EXPORT_FORMATS[0]) => {
@@ -1370,3 +1351,4 @@ const styles = StyleSheet.create({
   shareLabel: { fontSize: 15, fontWeight: '600' },
   shareDesc: { fontSize: 12, marginTop: 2 },
 });
+

@@ -271,19 +271,7 @@ export default function HistoryScreen() {
 
   // ---------- Document actions ----------
   const deleteDoc = async (id: string) => {
-    Alert.alert('Delete Document', 'Are you sure you want to delete this document?', [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Delete', style: 'destructive',
-        onPress: async () => {
-          try {
-            await fetch(`${BACKEND_URL}/api/documents/${id}`, { method: 'DELETE' });
-            setDocs(prev => prev.filter(d => d.id !== id));
-            setTotalDocs(prev => Math.max(0, prev - 1));
-          } catch { Alert.alert('Error', 'Failed to delete'); }
-        },
-      },
-    ]);
+    router.push({ pathname: '/delete-data', params: { document_id: id } });
   };
 
   const toggleSelection = (id: string) => {
@@ -891,3 +879,4 @@ const styles = StyleSheet.create({
   footerLoader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', paddingVertical: 16, gap: 8 },
   footerText: { fontSize: 13 },
 });
+

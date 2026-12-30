@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 
 from auth import require_admin
 from db import db
+from ownership import owned_db, owner_scope
 from helpers import send_email
 from models import (
     CloudSyncRequest,
@@ -84,10 +85,10 @@ async def healthz():
 # ── Stats ──────────────────────────────────────────────────────────────────
 
 @router.get("/stats")
-async def get_stats():
-    total = await db.documents.count_documents({})
-    locked = await db.documents.count_documents({"is_locked": True})
-    recent = await db.documents.find_one({}, {"_id": 0, "created_at": 1}, sort=[("created_at", -1)])
+async def get_stats(_owner=Depends(owner_scope)):
+    total = await owned_db.documents.count_documents({})
+    locked = await owned_db.documents.count_documents({"is_locked": True})
+    recent = await owned_db.documents.find_one({}, {"_id": 0, "created_at": 1}, sort=[("created_at", -1)])
     last_scan = "Never"
     if recent and recent.get("created_at"):
         created = recent["created_at"]
@@ -338,6 +339,7 @@ async def create_deletion_request(
 @router.post("/cloud/connect")
 async def cloud_connect(provider: str):
     """Get OAuth URL for cloud provider"""
+    raise HTTPException(501, "Cloud provider connections are not available yet")
     providers = {
         "google_drive": {"name": "Google Drive", "icon": "logo-google"},
         "dropbox": {"name": "Dropbox", "icon": "cloud-outline"},

@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
-  View, Text, TouchableOpacity, StyleSheet, ScrollView,
+  Platform, View, Text, TouchableOpacity, StyleSheet, ScrollView,
   ActivityIndicator, Alert, Dimensions, Linking,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -42,6 +42,7 @@ export default function SubscriptionScreen() {
   const { t } = useLanguage();
   const { user, isAuthenticated, accessToken, refreshUser } = useAuth();
   
+  const [purchasesAvailable, setPurchasesAvailable] = useState(false);
   const [tiers, setTiers] = useState<SubscriptionTier[]>([]);
   const [billingPeriod, setBillingPeriod] = useState<'monthly' | 'annual'>('annual');
   const [selectedTier, setSelectedTier] = useState<string | null>(null);
@@ -82,6 +83,7 @@ export default function SubscriptionScreen() {
       const data = await res.json();
       if (isMountedRef.current) {
         setTiers(data.tiers);
+        setPurchasesAvailable(data.purchases_available === true && Platform.OS === 'web');
       }
     } catch (e) {
       console.error('Failed to fetch tiers:', e);
@@ -162,47 +164,10 @@ export default function SubscriptionScreen() {
       const data = await res.json();
 
       if (res.ok) {
-        // Subscription initiated successfully
-        if (data.client_secret) {
-          // In production, this would open Stripe payment sheet
-          Alert.alert(
-            'Complete Payment',
-            `To complete your ${tier.name} subscription, you would be redirected to Stripe.\n\nPrice: ${formatPrice(billingPeriod === 'monthly' ? tier.monthly_price : tier.annual_price)}/${billingPeriod === 'monthly' ? 'month' : 'year'}`,
-            [
-              { text: 'Cancel', style: 'cancel' },
-              { 
-                text: 'Open Stripe Portal', 
-                onPress: async () => {
-                  try {
-                    // Try to open customer portal
-                    const portalRes = await fetch(`${BACKEND_URL}/api/subscriptions/portal`, {
-                      method: 'POST',
-                      headers,
-                    });
-                    if (portalRes.ok) {
-                      const portalData = await portalRes.json();
-                      if (portalData.url) {
-                        Linking.openURL(portalData.url);
-                      }
-                    }
-                  } catch (e) {
-                    console.log('Portal error:', e);
-                  }
-                }
-              }
-            ]
-          );
-        } else {
-          // Subscription created successfully (likely trial)
-          Alert.alert(
-            'Subscription Active!',
-            `You are now subscribed to the ${tier.name} plan!`,
-            [{ text: 'Great!', onPress: () => {
-              refreshUser();
-              router.back();
-            }}]
-          );
-        }
+        if (!data.url) throw new Error('Checkout is unavailable');
+        await Linking.openURL(data.url);
+        // Only a verified backend billing update can grant the plan.
+        await refreshUser();
       } else {
         // Handle errors
         throw new Error(data.detail || 'Failed to create subscription');
@@ -311,7 +276,7 @@ export default function SubscriptionScreen() {
             isCurrentPlan && { backgroundColor: colors.surfaceHighlight }
           ]}
           onPress={() => handleSubscribe(tier)}
-          disabled={subscribing || isCurrentPlan}
+          disabled={subscribing || isCurrentPlan || !purchasesAvailable}
         >
           {subscribing && selectedTier === tier.id ? (
             <ActivityIndicator color={tier.recommended ? '#FFF' : colors.primary} />
@@ -321,7 +286,7 @@ export default function SubscriptionScreen() {
               { color: tier.recommended ? '#FFF' : colors.primary },
               isCurrentPlan && { color: colors.textTertiary }
             ]}>
-              {isCurrentPlan ? 'Current Plan' : 'Get Started'}
+              {isCurrentPlan ? 'Current Plan' : purchasesAvailable ? 'Get Started' : 'Purchases unavailable'}
             </Text>
           )}
         </TouchableOpacity>
@@ -672,3 +637,4 @@ const styles = StyleSheet.create({
     fontStyle: 'italic',
   },
 });
+

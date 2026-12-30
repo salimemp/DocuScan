@@ -1,3 +1,4 @@
+import { useAuth } from '../contexts/AuthContext';
 import React, { useState, useEffect } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, TextInput, ScrollView,
@@ -6,7 +7,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import AsyncStorage from '../services/CredentialStorage';
 import * as LocalAuthentication from 'expo-local-authentication';
 import { useTheme } from '../hooks/useTheme';
 import { useLanguage } from '../hooks/useLanguage';
@@ -31,6 +32,7 @@ interface User {
 
 export default function ProfileScreen() {
   const router = useRouter();
+  const { logout } = useAuth();
   const { colors, shadows } = useTheme();
   const { t } = useLanguage();
   const { isAtLeastTablet } = useBreakpoint();
@@ -265,7 +267,7 @@ export default function ProfileScreen() {
           text: 'Logout',
           style: 'destructive',
           onPress: async () => {
-            await AsyncStorage.multiRemove([AUTH_TOKEN_KEY, USER_KEY, '@DocScanPro:refreshToken']);
+            await logout();
             router.replace('/auth');
           },
         },
@@ -538,6 +540,10 @@ export default function ProfileScreen() {
           </View>
         </TouchableOpacity>
 
+        <TouchableOpacity style={[styles.logoutBtn, { borderColor: '#DC2626' }]} onPress={() => router.push('/delete-data')}>
+          <Ionicons name="trash-outline" size={22} color="#DC2626" />
+          <Text style={styles.logoutText}>Manage or delete my data</Text>
+        </TouchableOpacity>
         {/* Logout */}
         <TouchableOpacity
           style={[styles.logoutBtn, { borderColor: '#DC2626' }]}
@@ -670,3 +676,4 @@ const styles = StyleSheet.create({
   },
   primaryBtnText: { color: '#FFF', fontSize: 16, fontWeight: '600' },
 });
+

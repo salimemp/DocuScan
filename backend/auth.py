@@ -38,10 +38,13 @@ from webauthn.helpers.structs import (
 )
 from webauthn.helpers.cose import COSEAlgorithmIdentifier
 
+from db import get_db as _shared_database
+
 # Configuration
-JWT_SECRET = os.environ.get('JWT_SECRET', secrets.token_hex(32))
+from session_keys import signing_key, verification_key
+JWT_SECRET = signing_key()[1]
 JWT_ALGORITHM = 'HS256'
-JWT_EXPIRY_HOURS = 24 * 7  # 7 days
+JWT_EXPIRY_HOURS = 1
 MAGIC_LINK_EXPIRY_MINUTES = 15
 EMAIL_CONFIRMATION_EXPIRY_HOURS = 24
 TOTP_ISSUER = 'DocScan Pro'
@@ -143,7 +146,7 @@ class PasskeyAuthFinish(BaseModel):
     credential: Dict[str, Any]
 
 class TokenRefresh(BaseModel):
-    refresh_token: str
+    refresh_token: Optional[str] = None
 
 class PasswordReset(BaseModel):
     email: EmailStr
@@ -247,7 +250,7 @@ async def upgrade_legacy_password_hash(user_id: str, password: str) -> bool:
     """
     try:
         from db import db as _db
-        new_hash = hash_password(password)
+        new_hash = await asyncio.to_thread(hash_password, password)
         result = await _db.users.update_one(
             {"user_id": user_id},
             {"$set": {"password_hash": new_hash, "password_hash_format": "bcrypt"}},
@@ -261,22 +264,30 @@ async def upgrade_legacy_password_hash(user_id: str, password: str) -> bool:
 
 def create_jwt_token(user_id: str, email: str, token_type: str = "access") -> str:
     """Create JWT token"""
-    expiry = JWT_EXPIRY_HOURS if token_type == "access" else JWT_EXPIRY_HOURS * 4
+    lifetimes = {"access": timedelta(hours=JWT_EXPIRY_HOURS), "refresh": timedelta(days=28), "2fa_pending": timedelta(minutes=10)}
+    if token_type not in lifetimes:
+        raise ValueError("Unsupported token purpose")
+    lifetime = lifetimes[token_type]
     payload = {
         "user_id": user_id,
         "email": email,
         "type": token_type,
-        "exp": datetime.now(timezone.utc) + timedelta(hours=expiry),
+        "exp": datetime.now(timezone.utc) + lifetime,
         "iat": datetime.now(timezone.utc),
         "jti": str(uuid.uuid4())
     }
-    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+    kid, key = signing_key()
+    return jwt.encode(payload, key, algorithm=JWT_ALGORITHM, headers={"kid": kid})
 
 def verify_jwt_token(token: str) -> Optional[Dict]:
     """Verify and decode JWT token"""
     try:
-        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        header = jwt.get_unverified_header(token)
+        key = verification_key(header.get("kid"))
+        payload = jwt.decode(token, key, algorithms=[JWT_ALGORITHM], options={"require": ["exp", "iat", "jti", "type", "user_id"]})
         return payload
+    except ValueError:
+        return None
     except jwt.ExpiredSignatureError:
         return None
     except jwt.InvalidTokenError:
@@ -381,11 +392,8 @@ async def send_verification_email(email: str, token: str, email_type: str = "con
 # ── Database Dependency ────────────────────────────────────────────────────
 
 def get_db():
-    """Get database instance - this will be overridden by main app"""
-    from motor.motor_asyncio import AsyncIOMotorClient
-    mongo_url = os.environ.get('MONGO_URL', 'mongodb://localhost:27017')
-    client = AsyncIOMotorClient(mongo_url)
-    return client[os.environ.get('DB_NAME', 'docscan')]
+    from db import get_db as shared_database
+    return shared_database()
 
 # ── Authentication Middleware ────────────────────────────────────────────────
 
@@ -396,23 +404,29 @@ async def get_current_user(
     """Get current user from JWT token"""
     token = None
     
-    # Try cookie first
-    token = request.cookies.get("access_token")
-    
-    # Then try Authorization header
-    if not token and authorization:
+    # An explicit bearer identity takes precedence over an ambient cookie.
+    if authorization:
         if authorization.startswith("Bearer "):
             token = authorization[7:]
+    if not token:
+        token = request.cookies.get("access_token")
     
     if not token:
         return None
     
     payload = verify_jwt_token(token)
-    if not payload:
+    if not payload or payload.get("type") != "access":
         return None
     
     db = get_db()
     user = await db.users.find_one({"user_id": payload["user_id"]}, {"_id": 0})
+    if not user:
+        return None
+    invalid_before = user.get("tokens_invalid_before")
+    if invalid_before and payload.get("iat", 0) <= invalid_before:
+        return None
+    subscription = await db.subscriptions.find_one({"user_id": user["user_id"], "status": {"$in": ["active", "trialing"]}})
+    user["subscription_tier"] = subscription.get("tier") if subscription else None
     return user
 
 async def require_auth(
@@ -502,7 +516,7 @@ async def register(data: UserRegister, request: Request):
         "user_id": user_id,
         "email": data.email.lower(),
         "name": data.name,
-        "password_hash": hash_password(data.password),
+        "password_hash": await asyncio.to_thread(hash_password, data.password),
         "email_verified": False,
         "is_admin": is_admin,
         "two_factor_enabled": False,
@@ -562,7 +576,7 @@ async def login(data: UserLogin, response: Response):
     if not user.get("password_hash"):
         raise HTTPException(400, "Please use social login or magic link for this account")
     
-    if not verify_password(data.password, user["password_hash"]):
+    if not await asyncio.to_thread(verify_password, data.password, user["password_hash"]):
         raise HTTPException(401, "Invalid email or password")
 
     # Lazy-upgrade legacy SHA-256-salt hashes to bcrypt after a successful
@@ -633,6 +647,11 @@ async def verify_2fa_login(data: TwoFactorVerify, response: Response):
     if not verify_totp(user["two_factor_secret"], data.code):
         raise HTTPException(401, "Invalid 2FA code")
     
+    from pymongo.errors import DuplicateKeyError
+    try:
+        await db.used_refresh_tokens.insert_one({"_id": payload["jti"], "user_id": user["user_id"], "expires_at": datetime.fromtimestamp(payload["exp"], timezone.utc)})
+    except DuplicateKeyError:
+        raise HTTPException(401, "Two-factor challenge was already used")
     # Create full tokens
     access_token = create_jwt_token(user["user_id"], user["email"], "access")
     refresh_token = create_jwt_token(user["user_id"], user["email"], "refresh")
@@ -890,9 +909,9 @@ async def get_me(user: Dict = Depends(require_auth)):
     )
 
 @auth_router.post("/refresh")
-async def refresh_token(data: TokenRefresh, response: Response):
+async def refresh_token(data: TokenRefresh, response: Response, request: Request):
     """Refresh access token"""
-    payload = verify_jwt_token(data.refresh_token)
+    payload = verify_jwt_token(data.refresh_token or request.cookies.get("refresh_token", ""))
     
     if not payload or payload.get("type") != "refresh":
         raise HTTPException(401, "Invalid refresh token")
@@ -903,6 +922,15 @@ async def refresh_token(data: TokenRefresh, response: Response):
     if not user:
         raise HTTPException(404, "User not found")
     
+    invalid_before = user.get("tokens_invalid_before", 0)
+    if payload.get("iat", 0) <= invalid_before:
+        raise HTTPException(401, "Session revoked")
+    # Atomic refresh consumption makes replay fail across workers.
+    from pymongo.errors import DuplicateKeyError
+    try:
+        await db.used_refresh_tokens.insert_one({"_id": payload["jti"], "user_id": user["user_id"], "expires_at": datetime.fromtimestamp(payload["exp"], timezone.utc)})
+    except DuplicateKeyError:
+        raise HTTPException(401, "Refresh token already used")
     access_token = create_jwt_token(user["user_id"], user["email"], "access")
     new_refresh_token = create_jwt_token(user["user_id"], user["email"], "refresh")
     
@@ -924,7 +952,10 @@ async def refresh_token(data: TokenRefresh, response: Response):
 @auth_router.post("/logout")
 async def logout(response: Response, user: Dict = Depends(get_current_user)):
     """Logout user"""
-    response.delete_cookie("access_token")
+    if user:
+        await get_db().users.update_one({"user_id": user["user_id"]}, {"$set": {"tokens_invalid_before": int(datetime.now(timezone.utc).timestamp())}})
+    response.delete_cookie("access_token", secure=True, samesite="none")
+    response.delete_cookie("refresh_token", path="/api/auth", secure=True, samesite="none")
     return {"message": "Logged out successfully"}
 
 @auth_router.post("/password/reset-request")
@@ -975,7 +1006,8 @@ async def confirm_password_reset(data: PasswordResetConfirm):
     await db.users.update_one(
         {"user_id": reset["user_id"]},
         {"$set": {
-            "password_hash": hash_password(data.new_password),
+            "password_hash": await asyncio.to_thread(hash_password, data.new_password),
+            "tokens_invalid_before": int(datetime.now(timezone.utc).timestamp()),
             "updated_at": datetime.now(timezone.utc)
         }}
     )
@@ -1347,3 +1379,4 @@ async def list_passkeys(user: Dict = Depends(require_auth)):
 
 # Export router
 __all__ = ['auth_router', 'get_current_user', 'require_auth', 'require_admin']
+

@@ -83,3 +83,6 @@ python-multipart==0.0.22
 tenacity==9.1.4
 httpx==0.28.1
 aiohttp==3.13.3
+
+# Unicode shaping for Arabic and Indic PDF exports
+uharfbuzz==0.53.0

@@ -1,0 +1,26 @@
+name: Ownership and privacy regressions
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  security-policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Compile backend
+        run: python -m compileall -q backend
+      - name: Run isolated security regressions
+        run: python -m unittest discover -s backend/tests -p test_security_regressions.py -v
+      - name: Run rotation, migration and external image regressions
+        run: python -m unittest discover -s backend/tests -p test_open_findings.py -v
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Run native vault and account isolation tests
+        run: node --test frontend/tests/security-storage.test.cjs

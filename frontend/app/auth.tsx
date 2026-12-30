@@ -7,7 +7,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import AsyncStorage from '../services/CredentialStorage';
 import * as LocalAuthentication from 'expo-local-authentication';
 import * as WebBrowser from 'expo-web-browser';
 import * as Linking from 'expo-linking';
@@ -37,7 +37,7 @@ export default function AuthScreen() {
   const { colors, shadows } = useTheme();
   const { t } = useLanguage();
   const { isAtLeastTablet } = useBreakpoint();
-  const { login, register, isAuthenticated, isLoading: authLoading, user } = useAuth();
+  const { login, register, isAuthenticated, isLoading: authLoading, user, acceptSession } = useAuth();
   
   const [mode, setMode] = useState<AuthMode>('login');
   const [email, setEmail] = useState('');
@@ -93,7 +93,7 @@ export default function AuthScreen() {
       
       if (result.requires_2fa) {
         // Navigate to 2FA verification
-        Alert.alert('2FA Required', 'Two-factor authentication is enabled. Please enter your code.');
+        router.push('/verify-2fa');
         return;
       }
       
@@ -276,10 +276,8 @@ export default function AuthScreen() {
     }
   };
 
-  const saveAuth = async (data: { access_token?: string; refresh_token?: string; token?: string; user: { id: string; email: string; name: string } }) => {
-    await AsyncStorage.setItem(AUTH_TOKEN_KEY, data.access_token || data.token || '');
-    await AsyncStorage.setItem(REFRESH_TOKEN_KEY, data.refresh_token || '');
-    await AsyncStorage.setItem(USER_KEY, JSON.stringify(data.user));
+  const saveAuth = async (data: { access_token: string; refresh_token?: string; user: import('../contexts/AuthContext').User }) => {
+    await acceptSession(data);
   };
 
   const renderLoginForm = () => (
@@ -758,3 +756,4 @@ const styles = StyleSheet.create({
     lineHeight: 18,
   },
 });
+

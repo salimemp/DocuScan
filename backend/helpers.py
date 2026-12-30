@@ -34,9 +34,9 @@ logger = logging.getLogger(__name__)
 
 def get_api_key() -> str:
     """Return the active Gemini API key (or Emergent fallback)."""
-    key = os.environ.get("GEMINI_API_KEY") or os.environ.get("EMERGENT_LLM_KEY")
+    key = os.environ.get("GEMINI_API_KEY")
     if not key:
-        raise HTTPException(500, "No AI API key configured")
+        raise HTTPException(503, "AI service is not configured")
     return key
 
 
@@ -53,17 +53,23 @@ def safe_latin(text: str) -> str:
 def hash_password(password: str) -> str:
     """SHA-256 hex digest. (NB: this is the legacy doc-password hash. The
     `auth.py` module uses bcrypt for user passwords; don't confuse them.)"""
-    return hashlib.sha256(password.encode()).hexdigest()
+    import bcrypt
+    return bcrypt.hashpw(hashlib.sha256(password.encode()).digest(), bcrypt.gensalt(rounds=12)).decode()
 
 
 def verify_password(password: str, hashed: str) -> bool:
-    return hash_password(password) == hashed
+    import bcrypt, secrets
+    if hashed.startswith("$2"):
+        return bcrypt.checkpw(hashlib.sha256(password.encode()).digest(), hashed.encode())
+    return secrets.compare_digest(hashlib.sha256(password.encode()).hexdigest(), hashed)
 
 
 # ── B64 ↔ image conversions ─────────────────────────────────────────────────
 
 def b64_to_cv2(b64_string: str) -> np.ndarray:
-    img_data = base64.b64decode(strip_b64_prefix(b64_string))
+    checked = b64_to_pil(b64_string)
+    checked.close()
+    img_data = base64.b64decode(strip_b64_prefix(b64_string), validate=True)
     nparr = np.frombuffer(img_data, np.uint8)
     return cv2.imdecode(nparr, cv2.IMREAD_COLOR)
 
@@ -80,8 +86,20 @@ def pil_to_b64(img: Image.Image, fmt: str = "JPEG") -> str:
 
 
 def b64_to_pil(b64_string: str) -> Image.Image:
-    img_data = base64.b64decode(strip_b64_prefix(b64_string))
-    return Image.open(io.BytesIO(img_data))
+    try:
+        data = base64.b64decode(strip_b64_prefix(b64_string), validate=True)
+        if len(data) > 10 * 1024 * 1024:
+            raise HTTPException(413, 'Image exceeds 10 MB')
+        image = Image.open(io.BytesIO(data))
+        if image.width * image.height > 20_000_000 or getattr(image, 'n_frames', 1) > 1:
+            image.close()
+            raise HTTPException(413, 'Image dimensions or frame count exceed the processing limit')
+        image.load()
+        return image
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(422, 'Invalid or unsupported image')
 
 
 # ── Image processing ────────────────────────────────────────────────────────

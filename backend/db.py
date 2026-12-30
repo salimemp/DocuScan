@@ -27,6 +27,11 @@ from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
 _ROOT = Path(__file__).parent
 load_dotenv(_ROOT / ".env")
 
+if os.environ.get("APP_ENV", "production") != "development":
+    missing = [name for name in ("MONGO_URL", "DB_NAME") if not os.environ.get(name)]
+    if missing:
+        raise RuntimeError("Explicit production database configuration is required: " + ", ".join(missing))
+
 _MONGO_URL = os.environ.get("MONGO_URL", "mongodb://localhost:27017")
 _DB_NAME = os.environ.get("DB_NAME", "docscanpro")
 

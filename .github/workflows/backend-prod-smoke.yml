@@ -52,30 +52,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
-    services:
-      # MongoDB 7.0 in single-node replica-set mode. The replica-set flag
-      # is passed to mongod via the service `command:` block (not via
-      # `options:` — those go to docker, not mongod).
-      mongodb:
-        image: mongo:7.0
-        ports:
-          - 27017:27017
-        env:
-          MONGO_INITDB_ROOT_USERNAME: ""
-          MONGO_INITDB_ROOT_PASSWORD: ""
-        options: >-
-          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1}).ok'"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-        # mongod flags for single-node replica set. The `--replSet rs0`
-        # arg must go here, NOT in options: (options are docker flags).
-        command: >
-          mongod
-          --replSet rs0
-          --bind_ip_all
-
     steps:
+      - name: Start MongoDB replica set container
+        run: |
+          docker run -d --name docscan-mongo -p 27017:27017 mongo:7.0 mongod --replSet rs0 --bind_ip_all
       - name: Checkout
         uses: actions/checkout@v4
 

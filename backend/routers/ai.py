@@ -17,14 +17,10 @@ from datetime import datetime, timezone
 # the import surface (ImageContent / LlmChat / UserMessage) but raises
 # NotImplementedError on construction, so the AI endpoints return 501
 # instead of crashing the whole app.
-_STUB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "local_stubs")
-if _STUB_DIR not in sys.path:
-    sys.path.insert(0, _STUB_DIR)
-
-from emergentintegrations.llm.chat import ImageContent, LlmChat, UserMessage  # noqa: E402
+from llm_client import ImageContent, LlmChat, UserMessage
 from fastapi import APIRouter, HTTPException
 
-from db import db
+from ownership import owned_db as db
 from helpers import (
     DOCUMENT_CATEGORIES,
     get_api_key,
@@ -130,6 +126,8 @@ IMPORTANT:
     except json.JSONDecodeError as e:
         logger.error(f"Failed to parse AI response: {e}")
         raise HTTPException(500, "Failed to parse business card data")
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Business card scan error: {e}")
         raise HTTPException(500, f"Failed to scan business card: {str(e)}")
@@ -242,6 +240,8 @@ Be thorough but concise. Use proper mathematical notation where possible."""
             "original_equation": request.equation if request.equation else "Extracted from image"
         }
         
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Math solver error: {e}")
         raise HTTPException(500, f"Failed to solve math problem: {str(e)}")
@@ -323,11 +323,14 @@ Return JSON format:
         
         return {"success": True, **result}
         
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Categorization error: {e}")
         raise HTTPException(500, f"Failed to categorize document: {str(e)}")
 
 
 # ── Batch Scanning Endpoint ────────────────────────────────────────────────
+
 
 

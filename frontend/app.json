@@ -100,7 +100,13 @@
       ],
       "./plugins/force-androidx",
       "./plugins/widget-plugin",
-      "expo-font"
+      "expo-font",
+      [
+        "expo-secure-store",
+        {
+          "configureAndroidBackup": true
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": true

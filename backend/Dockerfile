@@ -23,11 +23,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /install
 
 COPY requirements.txt .
-# emergentintegrations is hosted on Emergent's private index, not PyPI.
-# Use --extra-index-url so pip falls back to PyPI for everything else.
+# Dependencies come only from the configured trusted Python index.
 RUN pip install --upgrade pip \
     && pip install --prefix=/install/deps \
-        --extra-index-url https://d33sy5i8bnduwe.cloudfront.net/simple/ \
         -r requirements.txt
 
 # ─── Stage 2: Runtime ──────────────────────────────────────────
@@ -42,6 +40,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgl1 \
     libglib2.0-0 \
+    fonts-noto-core \
     libjpeg62-turbo \
     zlib1g \
     curl \
@@ -66,3 +65,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
 # Exec form via sh -c so $PORT expansion works (Railway injects $PORT at runtime).
 # Echo the actual PORT to logs first to make debugging easier.
 CMD ["sh", "-c", "echo \"🚀 Starting uvicorn on port ${PORT:-8001}\" && exec uvicorn server:app --host 0.0.0.0 --port ${PORT:-8001} --workers 1"]
+

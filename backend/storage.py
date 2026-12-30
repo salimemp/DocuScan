@@ -189,6 +189,8 @@ class S3Storage(ImageStorage):
         self.region = os.environ.get("S3_REGION", "auto")
         self.endpoint_url = os.environ.get("S3_ENDPOINT_URL") or None
         self.public_base = os.environ.get("S3_PUBLIC_BASE_URL", "").rstrip("/")
+        if self.public_base and os.environ.get("APP_ENV", "production") != "development":
+            raise RuntimeError("Private document images cannot use a public storage URL")
         self.signed_ttl = int(os.environ.get("S3_SIGNED_URL_TTL", str(self.DEFAULT_SIGNED_URL_TTL)))
 
         self._client = boto3.client(
@@ -209,7 +211,7 @@ class S3Storage(ImageStorage):
         key = f"{prefix}/{uuid.uuid4().hex}"
         # Cache-Control: immutable + 1y max-age. These images never change
         # once uploaded (the upload creates a new key).
-        cache_control = "public, max-age=31536000, immutable"
+        cache_control = "private, no-store"
 
         # boto3 needs the correct content_type passed explicitly on
         # R2/MinIO since the SDK doesn't always infer from the key.
@@ -231,6 +233,8 @@ class S3Storage(ImageStorage):
     def delete_image(self, descriptor: dict) -> None:
         key = descriptor.get("key")
         bucket = descriptor.get("bucket", self.bucket)
+        if bucket != self.bucket:
+            raise ValueError("Unexpected image bucket")
         if not key:
             return
         try:
@@ -238,21 +242,12 @@ class S3Storage(ImageStorage):
         except Exception as e:
             # Don't fail the caller — orphaned objects are recoverable.
             logger.warning("S3Storage.delete_image failed for %s: %s", key, e)
+            raise
 
     def get_url(self, descriptor: dict) -> str:
-        if self.public_base and "key" in descriptor:
-            return f"{self.public_base}/{descriptor['key']}"
-        if "url" in descriptor:
-            return descriptor["url"]
-        # Last resort: generate a presigned URL.
-        try:
-            return self._client.generate_presigned_url(
-                "get_object",
-                Params={"Bucket": self.bucket, "Key": descriptor["key"]},
-                ExpiresIn=self.signed_ttl,
-            )
-        except Exception:
-            return ""
+        if descriptor.get('bucket', self.bucket) != self.bucket:
+            raise ValueError('Unexpected image bucket')
+        return self._public_url(descriptor['key'])
 
     def _public_url(self, key: str) -> str:
         if self.public_base:
@@ -260,7 +255,7 @@ class S3Storage(ImageStorage):
         return self._client.generate_presigned_url(
             "get_object",
             Params={"Bucket": self.bucket, "Key": key},
-            ExpiresIn=self.signed_ttl,
+            ExpiresIn=min(self.signed_ttl, 300),
         )
 
 
@@ -320,7 +315,11 @@ def store_image_bytes(data: bytes, *, content_type: str = "image/jpeg",
 
     Use this when the endpoint has bytes in hand (e.g. process_image, scan).
     """
-    return get_storage().put_image(data, content_type=content_type, prefix=prefix)
+    from ownership import principal
+    owner = principal.get()
+    if not owner:
+        raise ValueError("An authenticated owner is required for uploads")
+    return get_storage().put_image(data, content_type=content_type, prefix=f"owners/{owner['user_id']}/{prefix}")
 
 
 def store_image_b64(b64_or_data_uri: str, *, prefix: str = "scans") -> dict:
@@ -330,9 +329,7 @@ def store_image_b64(b64_or_data_uri: str, *, prefix: str = "scans") -> dict:
     /scan, /business-cards/scan, /process-image).
     """
     payload, content_type = _split_data_uri(b64_or_data_uri)
-    return get_storage().put_image(
-        base64.b64decode(payload), content_type=content_type, prefix=prefix
-    )
+    return store_image_bytes(base64.b64decode(payload, validate=True), content_type=content_type, prefix=prefix)
 
 
 def doc_image_url(doc: dict) -> str:
@@ -343,6 +340,8 @@ def doc_image_url(doc: dict) -> str:
     frontend work transparently against mixed old/new documents during
     the migration window.
     """
+    if doc.get("image_descriptor"):
+        return get_storage().get_url(doc["image_descriptor"])
     if doc.get("image_url"):
         return doc["image_url"]
     legacy = doc.get("image")
@@ -355,6 +354,8 @@ def doc_image_url(doc: dict) -> str:
 
 
 def doc_thumbnail_url(doc: dict) -> str:
+    if doc.get("image_thumbnail_descriptor"):
+        return get_storage().get_url(doc["image_thumbnail_descriptor"])
     if doc.get("image_thumbnail_url"):
         return doc["image_thumbnail_url"]
     legacy = doc.get("image_thumbnail")

@@ -1,3 +1,5 @@
+import asyncio
+import re
 """
 Document Security Module for DocScan Pro
 Provides:
@@ -26,25 +28,25 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-# Database connection — defer connection until first use to avoid module-import
-# crashes if MONGO_URL is malformed (e.g., has unresolved <cluster> placeholders).
-mongo_url = os.environ.get('MONGO_URL', '')
-client = None
-db = None
-try:
-    if mongo_url and '<' not in mongo_url:
-        client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=5000)
-        db = client[os.environ.get('DB_NAME', 'docscanpro')]
-except Exception as e:
-    print(f"⚠️  document_security: could not init Mongo client: {e}", flush=True)
+from ownership import owned_db as db, principal
+from db import db as raw_db
+from external_images import materialize_managed_images, prepare_cleanup, finish_cleanup
+from storage import get_storage
 
 security_router = APIRouter(prefix="/security", tags=["security"])
+
+@security_router.get("/encryption-status")
+async def encryption_status(document_id: str):
+    document = await raw_db.documents.find_one({"id": document_id, "owner_id": principal.get()['user_id']}, {"_id": 0, "crypto_state": 1, "is_encrypted": 1})
+    if not document:
+        raise HTTPException(404, "Document not found")
+    return {"status": document.get('crypto_state', 'ready'), "is_encrypted": document.get('is_encrypted', False)}
 
 # Encryption constants
 SALT_SIZE = 16
 NONCE_SIZE = 12
 KEY_SIZE = 32  # 256 bits for AES-256
-ITERATIONS = 100000
+ITERATIONS = 600000
 
 # Secure enclave categories
 SENSITIVE_CATEGORIES = [
@@ -117,13 +119,13 @@ class SecureEnclaveStats(BaseModel):
     by_enclave_level: Dict[str, int] = {}
 
 
-def derive_key(password: str, salt: bytes) -> bytes:
+def derive_key(password: str, salt: bytes, iterations: int = ITERATIONS) -> bytes:
     """Derive an encryption key from password using PBKDF2"""
     kdf = PBKDF2HMAC(
         algorithm=hashes.SHA256(),
         length=KEY_SIZE,
         salt=salt,
-        iterations=ITERATIONS,
+        iterations=iterations,
         backend=default_backend()
     )
     return kdf.derive(password.encode())
@@ -238,20 +240,14 @@ async def encrypt_document(request: EncryptDocumentRequest):
         if doc.get('is_encrypted'):
             raise HTTPException(400, "Document is already encrypted")
         
-        # Generate salt and derive key
         salt = secrets.token_bytes(SALT_SIZE)
-        key = derive_key(request.password, salt)
-        
-        # Prepare content to encrypt (images + text)
-        content_to_encrypt = {
-            'pages': doc.get('pages', []),
-            'extracted_text': doc.get('extracted_text', ''),
-            'summary': doc.get('summary', ''),
-            'image_thumbnail': doc.get('image_thumbnail', ''),
-        }
-        
+        key = await asyncio.to_thread(derive_key, request.password, salt, ITERATIONS)
+        materialized, sources = await asyncio.to_thread(materialize_managed_images, doc, get_storage())
+        keep = {"_id", "id", "owner_id", "created_at", "_revision"}
+        content_to_encrypt = {k: v for k, v in materialized.items() if k not in keep}
+
         # Encrypt content
-        content_bytes = json.dumps(content_to_encrypt).encode('utf-8')
+        content_bytes = json.dumps(content_to_encrypt, default=str).encode('utf-8')
         encrypted_content, nonce = encrypt_data(content_bytes, key)
         
         # Determine enclave level based on category
@@ -261,6 +257,8 @@ async def encrypt_document(request: EncryptDocumentRequest):
         
         # Update document with encrypted data
         update_data = {
+            'title': '[Encrypted document]', 'document_type': 'encrypted',
+            'encryption_iterations': ITERATIONS,
             'is_encrypted': True,
             'encrypted_content': base64.b64encode(encrypted_content).decode(),
             'encryption_nonce': base64.b64encode(nonce).decode(),
@@ -276,18 +274,31 @@ async def encrypt_document(request: EncryptDocumentRequest):
             'updated_at': datetime.now(timezone.utc).isoformat(),
         }
         
-        await db.documents.update_one(
-            {"id": request.document_id},
-            {"$set": update_data}
-        )
-        
-        return {
-            "success": True,
-            "message": "Document encrypted successfully",
-            "is_in_enclave": request.move_to_enclave,
-            "enclave_level": enclave_level
-        }
-        
+        for source in sources:
+            references = await raw_db.documents.count_documents({"_id": {"$ne": doc['_id']}, "$or": [{"image_descriptor.key": source['key'], "image_descriptor.bucket": source['bucket']}, {"image_thumbnail_descriptor.key": source['key'], "image_thumbnail_descriptor.bucket": source['bucket']}]})
+            if references:
+                raise HTTPException(409, "A storage object is shared by multiple records; migrate to separate owned objects before encryption")
+        operation = await prepare_cleanup(doc, sources)
+        update_data['crypto_state'] = 'cleanup' if operation else 'ready'
+        update_data['crypto_cleanup_id'] = operation
+        if sources:
+            update_data['crypto_sources'] = sources
+        # Compare the complete source snapshot, including BSON datatypes.
+        # Concurrent edits/deletion cause a conflict, never a stale overwrite.
+        result = await raw_db.documents.update_one(
+            {"_id": doc['_id'], "owner_id": principal.get()['user_id'], "$expr": {"$eq": ["$$ROOT", {"$literal": doc}]}},
+            {"$set": update_data, "$unset": {k: "" for k in content_to_encrypt if k not in update_data}, "$inc": {"_revision": 1}})
+        if not result.modified_count:
+            if operation:
+                await raw_db.image_cleanup_jobs.update_one({"_id": operation}, {"$set": {"status": "cancelled"}, "$unset": {"sources": ""}})
+            raise HTTPException(409, "Document changed; retry encryption")
+        if operation:
+            try:
+                await finish_cleanup(operation)
+            except Exception:
+                return {"success": False, "status": "cleanup_pending", "message": "Encrypted content is saved; plaintext object cleanup is pending", "operation_id": operation}
+        return {"success": True, "status": "completed", "is_in_enclave": request.move_to_enclave, "enclave_level": enclave_level}
+
     except HTTPException:
         raise
     except Exception as e:
@@ -307,7 +318,7 @@ async def decrypt_document(request: DecryptDocumentRequest):
         
         # Derive key from password
         salt = base64.b64decode(doc['encryption_salt'])
-        key = derive_key(request.password, salt)
+        key = await asyncio.to_thread(derive_key, request.password, salt, doc.get("encryption_iterations", 100000))
         
         # Verify key
         if hash_key(key) != doc.get('key_hash'):
@@ -327,13 +338,14 @@ async def decrypt_document(request: DecryptDocumentRequest):
         return {
             "success": True,
             "document": {
+                **{k: v for k, v in decrypted_content.items() if k != "password_hash"},
                 "id": doc['id'],
-                "title": doc['title'],
+                "title": decrypted_content.get("title", doc["title"]),
                 "pages": decrypted_content.get('pages', []),
                 "extracted_text": decrypted_content.get('extracted_text', ''),
                 "summary": decrypted_content.get('summary', ''),
                 "image_thumbnail": decrypted_content.get('image_thumbnail', ''),
-                "document_type": doc.get('document_type'),
+                "document_type": decrypted_content.get('document_type', doc.get('document_type')),
                 "created_at": doc.get('created_at'),
                 "is_encrypted": True,
                 "is_in_enclave": doc.get('is_in_enclave', False),
@@ -360,7 +372,7 @@ async def remove_encryption(request: DecryptDocumentRequest):
         
         # Verify password
         salt = base64.b64decode(doc['encryption_salt'])
-        key = derive_key(request.password, salt)
+        key = await asyncio.to_thread(derive_key, request.password, salt, doc.get("encryption_iterations", 100000))
         
         if hash_key(key) != doc.get('key_hash'):
             raise HTTPException(401, "Incorrect password")
@@ -373,7 +385,9 @@ async def remove_encryption(request: DecryptDocumentRequest):
         
         # Restore plaintext data
         update_data = {
+            **decrypted_content,
             'is_encrypted': False,
+            'encryption_iterations': None,
             'encrypted_content': None,
             'encryption_nonce': None,
             'encryption_salt': None,
@@ -615,14 +629,14 @@ async def advanced_search(
 ):
     """Advanced document search with multiple filters"""
     try:
-        filter_query = {}
+        filter_query = {"is_locked": {"$ne": True}}
         
         # Text search
         if query:
             filter_query["$or"] = [
-                {"title": {"$regex": query, "$options": "i"}},
-                {"extracted_text": {"$regex": query, "$options": "i"}},
-                {"summary": {"$regex": query, "$options": "i"}}
+                {"title": {"$regex": re.escape(query[:200]), "$options": "i"}},
+                {"extracted_text": {"$regex": re.escape(query[:200]), "$options": "i"}},
+                {"summary": {"$regex": re.escape(query[:200]), "$options": "i"}}
             ]
         
         # Category filter
@@ -658,6 +672,8 @@ async def advanced_search(
         
         # Execute query
         total = await db.documents.count_documents(filter_query)
+        if sort_by not in {"created_at", "title", "document_type"}:
+            raise HTTPException(422, "Unsupported sort field")
         cursor = db.documents.find(filter_query).sort(sort_by, sort_dir).skip(offset).limit(limit)
         
         docs = []
@@ -688,3 +704,4 @@ async def advanced_search(
 
 
 __all__ = ['security_router', 'categorize_by_content', 'determine_sensitivity']
+

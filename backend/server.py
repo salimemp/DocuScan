@@ -35,8 +35,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, Request, Depends
+from fastapi.responses import JSONResponse, Response
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.cors import CORSMiddleware
 
@@ -48,6 +48,9 @@ from routers import system_router, scan_router, ai_router, documents_router
 from auth import auth_router
 from document_security import security_router
 from subscriptions import subscription_router
+from ownership import owner_scope
+from privacy import privacy_router, deletion_worker
+from external_images import retry_image_cleanup
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
@@ -91,12 +94,17 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             endpoint_type = "api"
 
         config = RATE_LIMITS.get(endpoint_type, RATE_LIMITS["api"])
-        allowed, info = rate_limiter.check_rate_limit(
-            request,
-            limit=config["limit"],
-            window_seconds=config["window"],
-            endpoint=endpoint_type,
-        )
+        if path in {"/health", "/", "/api/health", "/api/healthz"}:
+            return await call_next(request)
+        try:
+            allowed, info = await rate_limiter.check_shared(
+                request,
+                limit=config["limit"],
+                window_seconds=config["window"],
+                endpoint=endpoint_type,
+            )
+        except Exception:
+            return JSONResponse(status_code=503, content={"detail": "Request protection is temporarily unavailable"})
 
         if not allowed:
             return JSONResponse(
@@ -121,10 +129,47 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 #   • CORSMiddleware (first added = innermost = runs last on response)
 app.add_middleware(CORSMiddleware,
                    allow_credentials=True,
-                   allow_origins=["*"],
+                   allow_origins=[v.strip() for v in __import__("os").environ.get("ALLOWED_ORIGINS", APP_URL).split(",") if v.strip()],
                    allow_methods=["*"],
                    allow_headers=["*"])
 app.add_middleware(RateLimitMiddleware)
+
+@app.middleware("http")
+async def request_safety(request: Request, call_next):
+    if request.method not in {"GET", "HEAD", "OPTIONS"} and (request.cookies.get("access_token") or request.cookies.get("refresh_token")) and not request.headers.get("authorization"):
+        if request.headers.get("origin") not in [v.strip() for v in __import__("os").environ.get("ALLOWED_ORIGINS", APP_URL).split(",")]:
+            return JSONResponse(status_code=403, content={"detail": "Untrusted request origin"})
+    if __import__('os').environ.get('MAINTENANCE_MODE') == 'true' and request.url.path not in {'/health', '/api/healthz'}:
+        return JSONResponse(status_code=503, content={"detail": "Maintenance in progress"})
+    if request.url.path.startswith('/api/subscriptions/') and request.method != 'GET' and not request.url.path.endswith('/webhook'):
+        if __import__('os').environ.get('BILLING_ENABLED', 'false') != 'true':
+            return JSONResponse(status_code=503, content={"detail": "Purchases are unavailable"})
+    length = request.headers.get("content-length")
+    if length and (not length.isdigit() or int(length) > 25 * 1024 * 1024):
+        return JSONResponse(status_code=413, content={"detail": "Request exceeds 25 MB"})
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        # Bound chunked bodies too; do not trust Content-Length alone.
+        chunks, size = [], 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > 25 * 1024 * 1024:
+                return JSONResponse(status_code=413, content={"detail": "Request exceeds 25 MB"})
+            chunks.append(chunk)
+        request._body = b"".join(chunks)
+    response = await call_next(request)
+    if request.url.path.startswith('/api/auth/') and response.status_code == 200 and 'application/json' in response.headers.get('content-type', ''):
+        import json
+        body = b''.join([part async for part in response.body_iterator])
+        replacement = Response(content=body, status_code=response.status_code)
+        replacement.raw_headers = list(response.raw_headers)
+        try:
+            refresh = json.loads(body).get('refresh_token')
+            if refresh:
+                replacement.set_cookie('refresh_token', refresh, httponly=True, secure=True, samesite='none', path='/api/auth', max_age=28 * 86400)
+        except (ValueError, AttributeError):
+            pass
+        return replacement
+    return response
 
 
 # ── Root health probes (intentionally NO DB calls) ──────────────────────────
@@ -146,14 +191,15 @@ async def root_health_check():
 # their own tags. server.py just attaches them under the `/api` prefix.
 
 app.include_router(system_router, prefix="/api")
-app.include_router(scan_router, prefix="/api")
-app.include_router(ai_router, prefix="/api")
-app.include_router(documents_router, prefix="/api")
+app.include_router(privacy_router, prefix="/api")
+app.include_router(scan_router, prefix="/api", dependencies=[Depends(owner_scope)])
+app.include_router(ai_router, prefix="/api", dependencies=[Depends(owner_scope)])
+app.include_router(documents_router, prefix="/api", dependencies=[Depends(owner_scope)])
 
 # Third-party routers
 app.include_router(auth_router, prefix="/api")
 app.include_router(subscription_router, prefix="/api")
-app.include_router(security_router, prefix="/api")
+app.include_router(security_router, prefix="/api", dependencies=[Depends(owner_scope)])
 
 
 # ── Database indexes (run as fire-and-forget background task) ──────────────
@@ -197,6 +243,19 @@ async def _create_database_indexes_task():
 @app.on_event("startup")
 async def _kickoff_index_creation():
     """Schedule index creation as a background task — doesn't block startup."""
+    await db.deletion_jobs.create_index([("status", 1), ("lease_until", 1)])
+    await db.deletion_jobs.create_index("completed_at", expireAfterSeconds=604800)
+    await db.deletion_challenges.create_index("expires_at", expireAfterSeconds=0)
+    await db.used_refresh_tokens.create_index("expires_at", expireAfterSeconds=0)
+    await db.rate_limit_counters.create_index("expires_at", expireAfterSeconds=0)
+    await db.daily_usage.create_index("expires_at", expireAfterSeconds=0)
+    await db.stripe_events.create_index("event_id", unique=True)
+    for name in ("documents", "contacts", "signatures"):
+        await db[name].create_index([("owner_id", 1), ("created_at", -1)])
+    await db.document_grants.create_index("expires_at", expireAfterSeconds=0)
+    await db.image_cleanup_jobs.create_index("completed_at", expireAfterSeconds=604800)
+    app.state.image_cleanup_worker = asyncio.create_task(retry_image_cleanup())
+    app.state.deletion_worker = asyncio.create_task(deletion_worker())
     asyncio.create_task(_create_database_indexes_task())
     logger.info("⏳ Index creation scheduled in background; app is ready to serve traffic.")
 
@@ -224,5 +283,7 @@ _rebuild_models()
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
+    app.state.image_cleanup_worker.cancel()
+    app.state.deletion_worker.cancel()
     from db import client as db_client
     db_client.close()

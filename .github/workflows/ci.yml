@@ -36,7 +36,7 @@ jobs:
           cache-dependency-path: frontend/yarn.lock
 
       - name: Install dependencies
-        run: yarn install --frozen-lockfile || yarn install
+        run: yarn install --frozen-lockfile
 
       - name: TypeScript type check
         run: npx tsc --noEmit
@@ -117,23 +117,27 @@ jobs:
             sleep 1
           done
 
+      - name: Install Unicode fonts for export tests
+        run: sudo apt-get update && sudo apt-get install -y fonts-noto-core
       - name: Run tests
         run: |
           if [ -d "tests" ] && ls tests/*.py 1> /dev/null 2>&1; then
-            pytest tests/ -v --tb=short || echo "Some tests failed"
+            pytest tests/ -v --tb=short
           else
             echo "No test files found, skipping tests"
           fi
         env:
           MONGO_URL: mongodb://localhost:27017
           DB_NAME: docscan_test
-          JWT_SECRET: test-secret-key-for-ci
+          JWT_SECRET: ci-only-test-secret-key-at-least-32-characters
+          APP_ENV: development
 
   # ============================================
   # E2E Tests (Playwright)
   # ============================================
   e2e-tests:
     name: E2E Tests
+    if: ${{ vars.STAGING_URL != '' }}
     runs-on: ubuntu-latest
     needs: [frontend-check, backend-test]
     defaults:
@@ -152,7 +156,7 @@ jobs:
           cache-dependency-path: frontend/yarn.lock
 
       - name: Install dependencies
-        run: yarn install --frozen-lockfile || yarn install
+        run: yarn install --frozen-lockfile
 
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium
@@ -160,7 +164,7 @@ jobs:
       - name: Run E2E API tests
         run: npx playwright test tests/e2e/api.spec.ts --project=desktop-chrome
         env:
-          PLAYWRIGHT_BASE_URL: ${{ vars.STAGING_URL || 'https://document-scanner-pro-7.preview.emergentagent.com' }}
+          PLAYWRIGHT_BASE_URL: ${{ vars.STAGING_URL }}
 
       - name: Upload test results
         uses: actions/upload-artifact@v4
@@ -189,3 +193,4 @@ jobs:
           echo "| Frontend | ${{ needs.frontend-check.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Backend | ${{ needs.backend-test.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "| E2E Tests | ${{ needs.e2e-tests.result }} |" >> $GITHUB_STEP_SUMMARY
+

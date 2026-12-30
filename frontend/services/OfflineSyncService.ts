@@ -1,8 +1,9 @@
+import AccountStorage from './AccountStorage';
 /**
  * Offline Storage and Sync Service for DocScan Pro
  * Handles offline document storage and background sync
  */
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import AsyncStorage from './CredentialStorage';
 import NetInfo from '@react-native-community/netinfo';
 import * as FileSystem from 'expo-file-system';
 
@@ -98,7 +99,8 @@ class OfflineSyncService {
    * Get current sync status
    */
   async getStatus(): Promise<SyncStatus> {
-    const lastSync = await AsyncStorage.getItem(LAST_SYNC_KEY);
+    if (!AccountStorage.owner) return { isOnline: this.isOnline, lastSync: null, pendingItems: 0, isSyncing: false };
+    const lastSync = await AccountStorage.getItem(LAST_SYNC_KEY);
     const pending = await this.getPendingQueue();
     
     return {
@@ -129,7 +131,7 @@ class OfflineSyncService {
     };
     
     docs.push(newDoc);
-    await AsyncStorage.setItem(OFFLINE_DOCS_KEY, JSON.stringify(docs));
+    await AccountStorage.setItem(OFFLINE_DOCS_KEY, JSON.stringify(docs));
     
     // Add to sync queue
     await this.addToSyncQueue({
@@ -153,7 +155,7 @@ class OfflineSyncService {
    */
   async getOfflineDocuments(): Promise<OfflineDocument[]> {
     try {
-      const docs = await AsyncStorage.getItem(OFFLINE_DOCS_KEY);
+      const docs = await AccountStorage.getItem(OFFLINE_DOCS_KEY);
       return docs ? JSON.parse(docs) : [];
     } catch {
       return [];
@@ -175,7 +177,7 @@ class OfflineSyncService {
         synced: false,
       };
       
-      await AsyncStorage.setItem(OFFLINE_DOCS_KEY, JSON.stringify(docs));
+      await AccountStorage.setItem(OFFLINE_DOCS_KEY, JSON.stringify(docs));
       
       await this.addToSyncQueue({
         id: localId,
@@ -195,7 +197,7 @@ class OfflineSyncService {
     const doc = docs.find((d) => d.localId === localId);
     const filtered = docs.filter((d) => d.localId !== localId);
     
-    await AsyncStorage.setItem(OFFLINE_DOCS_KEY, JSON.stringify(filtered));
+    await AccountStorage.setItem(OFFLINE_DOCS_KEY, JSON.stringify(filtered));
     
     if (doc?.id && !doc.id.startsWith('local_')) {
       await this.addToSyncQueue({
@@ -218,7 +220,7 @@ class OfflineSyncService {
     const filtered = queue.filter((q) => q.id !== item.id);
     filtered.push(item);
     
-    await AsyncStorage.setItem(PENDING_SYNC_KEY, JSON.stringify(filtered));
+    await AccountStorage.setItem(PENDING_SYNC_KEY, JSON.stringify(filtered));
     this.notifyListeners();
   }
 
@@ -227,7 +229,7 @@ class OfflineSyncService {
    */
   async getPendingQueue(): Promise<SyncQueueItem[]> {
     try {
-      const queue = await AsyncStorage.getItem(PENDING_SYNC_KEY);
+      const queue = await AccountStorage.getItem(PENDING_SYNC_KEY);
       return queue ? JSON.parse(queue) : [];
     } catch {
       return [];
@@ -242,6 +244,9 @@ class OfflineSyncService {
       return { success: 0, failed: 0 };
     }
     
+    const accountOwner = AccountStorage.owner;
+    const accountEpoch = AccountStorage.epoch;
+    if (!accountOwner) return { success: 0, failed: 0 };
     this.isSyncing = true;
     this.notifyListeners();
     
@@ -252,7 +257,13 @@ class OfflineSyncService {
     
     for (const item of queue) {
       try {
-        await this.syncItem(item);
+        if (item.action === 'update') {
+          const local = (await this.getOfflineDocuments()).find(d => d.localId === item.id);
+          if (local) item.data.id = local.id;
+        }
+        if (AccountStorage.owner !== accountOwner || AccountStorage.epoch !== accountEpoch) break;
+        await this.syncItem(item, accountOwner);
+        if (AccountStorage.owner !== accountOwner || AccountStorage.epoch !== accountEpoch) break;
         success++;
         
         // Mark document as synced
@@ -260,6 +271,7 @@ class OfflineSyncService {
           await this.markAsSynced(item.id);
         }
       } catch (e) {
+        if (AccountStorage.owner !== accountOwner || AccountStorage.epoch !== accountEpoch) break;
         failed++;
         item.retries++;
         
@@ -273,8 +285,12 @@ class OfflineSyncService {
       }
     }
     
-    await AsyncStorage.setItem(PENDING_SYNC_KEY, JSON.stringify(remainingQueue));
-    await AsyncStorage.setItem(LAST_SYNC_KEY, new Date().toISOString());
+    if (AccountStorage.owner !== accountOwner || AccountStorage.epoch !== accountEpoch) {
+      this.isSyncing = false;
+      return { success, failed };
+    }
+    await AccountStorage.setItem(PENDING_SYNC_KEY, JSON.stringify(remainingQueue));
+    await AccountStorage.setItem(LAST_SYNC_KEY, new Date().toISOString());
     
     this.isSyncing = false;
     this.notifyListeners();
@@ -285,10 +301,12 @@ class OfflineSyncService {
   /**
    * Sync a single item
    */
-  private async syncItem(item: SyncQueueItem): Promise<void> {
+  private async syncItem(item: SyncQueueItem, accountOwner: string): Promise<void> {
     const token = await AsyncStorage.getItem('@DocScanPro:authToken');
+    if (!token) throw new Error('Sign in before syncing');
     const headers: HeadersInit = {
       'Content-Type': 'application/json',
+      'X-Client-Owner': accountOwner,
     };
     
     if (token) {
@@ -300,9 +318,19 @@ class OfflineSyncService {
         const createRes = await fetch(`${BACKEND_URL}/api/documents`, {
           method: 'POST',
           headers,
-          body: JSON.stringify(item.data),
+          body: JSON.stringify({ ...item.data, client_id: item.id, formatted_output: item.data.content ?? '', pages_data: item.data.pages ?? [] }),
         });
         if (!createRes.ok) throw new Error('Failed to create document');
+        const created = await createRes.json();
+        const documents = await this.getOfflineDocuments();
+        const local = documents.find(d => d.localId === item.id);
+        if (local) {
+          local.id = created.id;
+          await AccountStorage.setItem(OFFLINE_DOCS_KEY, JSON.stringify(documents));
+          const queue = await this.getPendingQueue();
+          for (const pending of queue) if (pending.id === item.id) pending.data.id = created.id;
+          await AccountStorage.setItem(PENDING_SYNC_KEY, JSON.stringify(queue));
+        }
         break;
         
       case 'update':
@@ -315,11 +343,7 @@ class OfflineSyncService {
         break;
         
       case 'delete':
-        const deleteRes = await fetch(`${BACKEND_URL}/api/documents/${item.data.id}`, {
-          method: 'DELETE',
-          headers,
-        });
-        if (!deleteRes.ok) throw new Error('Failed to delete document');
+        throw new Error('Online ownership confirmation is required to delete a saved document');
         break;
     }
   }
@@ -334,7 +358,7 @@ class OfflineSyncService {
     if (index !== -1) {
       docs[index].synced = true;
       docs[index].syncError = undefined;
-      await AsyncStorage.setItem(OFFLINE_DOCS_KEY, JSON.stringify(docs));
+      await AccountStorage.setItem(OFFLINE_DOCS_KEY, JSON.stringify(docs));
     }
   }
 
@@ -347,7 +371,7 @@ class OfflineSyncService {
     
     if (index !== -1) {
       docs[index].syncError = error;
-      await AsyncStorage.setItem(OFFLINE_DOCS_KEY, JSON.stringify(docs));
+      await AccountStorage.setItem(OFFLINE_DOCS_KEY, JSON.stringify(docs));
     }
   }
 
@@ -366,10 +390,20 @@ class OfflineSyncService {
    * Clear all offline data
    */
   async clearOfflineData(): Promise<void> {
-    await AsyncStorage.multiRemove([OFFLINE_DOCS_KEY, PENDING_SYNC_KEY, LAST_SYNC_KEY]);
+    await AccountStorage.multiRemove([OFFLINE_DOCS_KEY, PENDING_SYNC_KEY, LAST_SYNC_KEY]);
+    this.notifyListeners();
+  }
+
+  async removeConfirmedDeletedDocument(documentId: string): Promise<void> {
+    const docs = await this.getOfflineDocuments();
+    const removed = new Set(docs.filter(doc => doc.id === documentId).map(doc => doc.localId));
+    await AccountStorage.setItem(OFFLINE_DOCS_KEY, JSON.stringify(docs.filter(doc => doc.id !== documentId)));
+    const queue = await this.getPendingQueue();
+    await AccountStorage.setItem(PENDING_SYNC_KEY, JSON.stringify(queue.filter(item => !removed.has(item.id) && item.data.id !== documentId)));
     this.notifyListeners();
   }
 }
 
 export const offlineSyncService = new OfflineSyncService();
 export default offlineSyncService;
+

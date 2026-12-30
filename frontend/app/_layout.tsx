@@ -1,3 +1,4 @@
+import '../utils/apiTransport';
 import React, { useEffect, useState } from 'react';
 import { Stack, useRouter, useSegments, SplashScreen } from 'expo-router';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
@@ -51,7 +52,7 @@ function RootLayoutNav() {
     const isOnOnboarding = currentSegment === 'onboarding';
     const isOnIndex = currentSegment === undefined || currentSegment === ('index' as typeof currentSegment);
     // Public routes that shouldn't trigger onboarding redirect (good for SEO)
-    const isPublicRoute = currentSegment === 'blog' || currentSegment === 'feedback';
+    const isPublicRoute = ['blog', 'feedback', 'auth', 'verify-2fa', 'delete-data', 'delete-account'].includes(String(currentSegment));
     
     // If user hasn't completed onboarding and is not already there, redirect
     if (!hasCompletedOnboarding && !isOnOnboarding && !isPublicRoute) {
@@ -195,3 +196,4 @@ export default function RootLayout() {
     </QueryProvider>
   );
 }
+

@@ -30,15 +30,29 @@ class RateLimiter:
         """Get unique client identifier from request"""
         # Try to get real IP from headers (behind proxy)
         forwarded_for = request.headers.get('X-Forwarded-For')
-        if forwarded_for:
+        if forwarded_for and os.environ.get("TRUST_PROXY_HEADERS") == "true":
             ip = forwarded_for.split(',')[0].strip()
         else:
             ip = request.client.host if request.client else 'unknown'
         
         # Also consider user agent for fingerprinting
         user_agent = request.headers.get('User-Agent', '')
-        fingerprint = f"{ip}:{hashlib.md5(user_agent.encode()).hexdigest()[:8]}"
+        fingerprint = hashlib.sha256(ip.encode()).hexdigest()
         return fingerprint
+
+    async def check_shared(self, request, limit=60, window_seconds=60, endpoint="default"):
+        """Atomic fixed-window counters shared by all API workers."""
+        from db import db
+        from pymongo import ReturnDocument
+        from datetime import datetime, timezone
+        timestamp = time.time()
+        bucket = int(timestamp // window_seconds)
+        key = f"{self._get_client_id(request)}:{endpoint}:{bucket}"
+        record = await db.rate_limit_counters.find_one_and_update(
+            {"_id": key}, {"$inc": {"count": 1}, "$setOnInsert": {"expires_at": datetime.fromtimestamp((bucket + 2) * window_seconds, timezone.utc)}},
+            upsert=True, return_document=ReturnDocument.AFTER)
+        count = record["count"]
+        return count <= limit, {"limit": limit, "remaining": max(0, limit - count), "reset": int((bucket + 1) * window_seconds - timestamp), "window": window_seconds}
     
     def _cleanup_old_requests(self, client_id: str, window_seconds: int):
         """Remove requests older than the window"""
@@ -128,7 +142,9 @@ async def verify_turnstile_token(token: str, ip: Optional[str] = None) -> Tuple[
     """
     if not TURNSTILE_SECRET_KEY:
         # If no secret key configured, skip verification (dev mode)
-        return True, {"success": True, "message": "Turnstile verification skipped (no secret key)"}
+        if os.environ.get("APP_ENV", "production") != "development":
+            return False, {"success": False, "message": "Verification is not configured"}
+        return True, {"success": True, "message": "Development verification bypass"}
     
     try:
         form_data = {
@@ -222,3 +238,4 @@ def get_rate_limit_status(request: Request, endpoint: str = "api") -> Dict:
         endpoint=endpoint
     )
     return info
+

@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 # ── Scan / image processing ─────────────────────────────────────────────────
 
 class ScanRequest(BaseModel):
-    images: List[str]
+    images: List[str] = Field(min_length=1, max_length=10)
     mime_type: str = "image/jpeg"
 
 
@@ -61,7 +61,7 @@ class MeasurementRequest(BaseModel):
 # ── Batch scan ──────────────────────────────────────────────────────────────
 
 class BatchScanRequest(BaseModel):
-    images: List[str]
+    images: List[str] = Field(min_length=1, max_length=10)
     title_prefix: str = "Batch Scan"
     auto_categorize: bool = True
 
@@ -144,6 +144,8 @@ class PasswordVerify(BaseModel):
 # ── Documents ───────────────────────────────────────────────────────────────
 
 class DocumentCreate(BaseModel):
+    client_id: Optional[str] = Field(default=None, max_length=100)
+    pages_data: List[Dict[str, Any]] = Field(default_factory=list, max_length=10)
     document_type: str = "general_document"
     document_subtype: Optional[str] = None
     detected_language: str = "Unknown"
@@ -279,7 +281,7 @@ class TurnstileRequest(BaseModel):
 # ── Advanced search ────────────────────────────────────────────────────────
 
 class AdvancedSearchRequest(BaseModel):
-    query: Optional[str] = None
+    query: Optional[str] = Field(default=None, max_length=200)
     tags: Optional[List[str]] = None
     category: Optional[str] = None
     date_from: Optional[str] = None
@@ -288,5 +290,5 @@ class AdvancedSearchRequest(BaseModel):
     has_signature: Optional[bool] = None
     sort_by: str = "scannedAt"
     sort_order: str = "desc"
-    page: int = 1
-    limit: int = 20
+    page: int = Field(default=1, ge=1)
+    limit: int = Field(default=20, ge=1, le=100)

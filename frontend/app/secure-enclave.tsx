@@ -128,6 +128,7 @@ export default function SecureEnclaveScreen() {
     try {
       const docsToEncrypt = targetDocId ? [targetDocId] : Array.from(selectedDocs);
       
+      let pending = 0;
       for (const docId of docsToEncrypt) {
         const res = await fetch(`${BACKEND_URL}/api/security/encrypt-document`, {
           method: 'POST',
@@ -140,13 +141,12 @@ export default function SecureEnclaveScreen() {
           }),
         });
         
-        if (!res.ok) {
-          const data = await res.json();
-          throw new Error(data.detail || 'Encryption failed');
-        }
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Encryption failed');
+        if (data.status === 'cleanup_pending') pending++;
       }
       
-      Alert.alert('Success', `${docsToEncrypt.length} document(s) encrypted successfully`);
+      Alert.alert(pending ? 'Cleanup pending' : 'Encryption complete', pending ? `${docsToEncrypt.length - pending} complete; ${pending} waiting for plaintext object cleanup. Pending documents remain unavailable until cleanup succeeds.` : `${docsToEncrypt.length} document(s) encrypted successfully`);
       resetModals();
       fetchData();
     } catch (error: unknown) {
@@ -230,7 +230,7 @@ export default function SecureEnclaveScreen() {
       
       if (!res.ok) throw new Error('Failed to move document');
       
-      Alert.alert('Success', 'Document moved to secure enclave');
+      Alert.alert('Success', 'Document moved to sensitive category');
       fetchData();
     } catch (error: unknown) {
       Alert.alert('Error', getErrorMessage(error));
@@ -431,7 +431,7 @@ export default function SecureEnclaveScreen() {
         </TouchableOpacity>
         <View style={styles.headerCenter}>
           <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>
-            🔒 Secure Enclave
+            🔒 Encrypted documents
           </Text>
           <Text style={[styles.headerSubtitle, { color: colors.textSecondary }]}>
             Encrypted & Protected Documents
@@ -549,7 +549,7 @@ export default function SecureEnclaveScreen() {
                 {activeTab === 'encrypted'
                   ? 'No encrypted documents yet'
                   : activeTab === 'enclave'
-                  ? 'No documents in secure enclave'
+                  ? 'No documents in sensitive category'
                   : 'Start by scanning some documents'}
               </Text>
             </View>
@@ -604,7 +604,7 @@ export default function SecureEnclaveScreen() {
                 color={moveToEnclave ? colors.primary : colors.textTertiary}
               />
               <Text style={[styles.optionText, { color: colors.textPrimary }]}>
-                Move to Secure Enclave
+                Move to Encrypted documents
               </Text>
             </TouchableOpacity>
             
@@ -792,3 +792,4 @@ const styles = StyleSheet.create({
   removeEncryptionBtn: { marginTop: 16, alignItems: 'center' },
   removeEncryptionText: { color: '#EF4444', fontSize: 13, fontWeight: '500' },
 });
+

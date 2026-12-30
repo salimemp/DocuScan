@@ -131,10 +131,12 @@ class TestHelpers:
         assert strip_b64_prefix("RAW_BASE64") == "RAW_BASE64"
         assert strip_b64_prefix("") == ""
 
-    def test_hash_password_deterministic_and_unique(self):
-        from helpers import hash_password
-        assert hash_password("foo") == hash_password("foo")
-        assert hash_password("foo") != hash_password("bar")
+    def test_document_password_hash_is_salted_and_verifies(self):
+        from helpers import hash_password, verify_password
+        first, second = hash_password("foo"), hash_password("foo")
+        assert first != second
+        assert verify_password("foo", first)
+        assert not verify_password("bar", first)
 
     def test_get_api_key_raises_without_env(self, monkeypatch):
         from helpers import get_api_key
@@ -190,12 +192,12 @@ class TestExports:
         from exports import GENERATORS
         expected = {"pdf", "txt", "docx", "pptx", "xlsx", "html", "json",
                     "md", "markdown", "png", "jpg", "jpeg", "tiff", "bmp",
-                    "webp", "svg", "epub", "mobi"}
+                    "webp", "svg", "epub"}
         assert expected == set(GENERATORS.keys())
 
     @pytest.mark.parametrize("fmt", [
         "pdf", "docx", "pptx", "xlsx", "html", "json", "txt",
-        "md", "markdown", "svg", "epub", "mobi",
+        "md", "markdown", "svg", "epub",
     ])
     def test_text_based_formats(self, fmt, fake_doc):
         from exports import GENERATORS
@@ -245,6 +247,12 @@ class TestStorage:
         # Reset the singleton between tests.
         import storage
         storage._BACKEND = None
+        from ownership import principal
+        self.principal_token = principal.set({"user_id": "storage-test-owner"})
+
+    def teardown_method(self):
+        from ownership import principal
+        principal.reset(self.principal_token)
 
     def test_default_backend_is_inline(self):
         from storage import get_storage, InlineStorage

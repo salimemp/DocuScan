@@ -7,6 +7,7 @@ in the scan and ai routers).
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -18,7 +19,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 from pydantic import BaseModel
 
-from db import db
+from ownership import owned_db as db
 from exports import generate_export
 from helpers import (
     hash_password,
@@ -42,7 +43,9 @@ from models import (
     SignaturePlacement,
     SignatureRequest,
 )
-from storage import doc_thumbnail_url, store_image_b64
+from storage import doc_thumbnail_url, doc_image_url, store_image_b64
+from privacy import ConfirmDeletion, schedule_deletion
+from ownership import principal
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["documents"])
@@ -55,7 +58,13 @@ APP_URL = os.environ.get("APP_URL", "https://docscanpro.app").rstrip("/")
 
 @router.post("/documents", response_model=DocumentResponse)
 async def create_document(doc: DocumentCreate):
-    doc_id = str(uuid.uuid4())
+    doc_id = str(uuid.uuid5(uuid.NAMESPACE_URL, principal.get()["user_id"] + ":" + doc.client_id)) if doc.client_id else str(uuid.uuid4())
+    if doc.client_id:
+        existing = await db.documents.find_one({"id": doc_id}, {"_id": 0, "password_hash": 0})
+        if existing:
+            if existing.get("is_locked") or existing.get("is_encrypted"):
+                raise HTTPException(409, "Document already exists; open it through its protected route")
+            return DocumentResponse(**existing)
     now = datetime.now(timezone.utc)
     size_kb = round(len(doc.image_thumbnail or '') * 3 / 4 / 1024, 1)
     doc_dict = {
@@ -74,7 +83,16 @@ async def create_document(doc: DocumentCreate):
         descriptor = store_image_b64(doc.image_thumbnail, prefix="thumbnails")
         doc_dict["image_thumbnail_url"] = descriptor["url"]
         doc_dict["image_thumbnail_descriptor"] = descriptor
-    await db.documents.insert_one(doc_dict)
+    from pymongo.errors import DuplicateKeyError
+    try:
+        await db.documents.insert_one(doc_dict)
+    except DuplicateKeyError:
+        existing = await db.documents.find_one({"id": doc_id}, {"_id": 0, "password_hash": 0})
+        if not existing:
+            raise
+        if existing.get("is_locked") or existing.get("is_encrypted"):
+            raise HTTPException(409, "Document already exists; open it through its protected route")
+        return DocumentResponse(**existing)
     return DocumentResponse(**{k: v for k, v in doc_dict.items() if k != 'password_hash'})
 
 
@@ -97,8 +115,8 @@ async def list_documents(
     
     if search:
         query_filter["$or"] = [
-            {"title": {"$regex": search, "$options": "i"}},
-            {"tags": {"$regex": search, "$options": "i"}}
+            {"title": {"$regex": re.escape(search[:200]), "$options": "i"}},
+            {"tags": {"$regex": re.escape(search[:200]), "$options": "i"}}
         ]
     
     if document_type:
@@ -115,13 +133,17 @@ async def list_documents(
         "created_at": 1,
         "size_kb": 1,
         "is_locked": 1,
+        "is_encrypted": 1,
         "tags": 1,
         "image_thumbnail": 1,
         "image_thumbnail_url": 1,
+        "image_thumbnail_descriptor": 1,
         "pages_count": 1,
         "confidence": 1
     }
     
+    if sort_by not in {"created_at", "title", "document_type", "size_kb"}:
+        raise HTTPException(422, "Unsupported sort field")
     # Sort configuration
     sort_direction = -1 if sort_order == "desc" else 1
     
@@ -143,8 +165,11 @@ async def list_documents(
     # `image_thumbnail` (base64). The frontend can opt-in to the URL
     # field and ignore the legacy base64.
     for d in docs:
-        if not d.get("image_thumbnail_url"):
-            d["image_thumbnail_url"] = doc_thumbnail_url(d)
+        if d.get("is_locked") or d.get("is_encrypted"):
+            d["image_thumbnail"] = None
+            d["image_thumbnail_url"] = None
+            continue
+        d["image_thumbnail_url"] = doc_thumbnail_url(d)
 
     return PaginatedDocumentsResponse(
         documents=[DocumentListItem(**d) for d in docs],
@@ -162,7 +187,8 @@ async def list_documents(
 @router.get("/documents/all", response_model=List[DocumentResponse])
 async def list_all_documents(limit: int = Query(100, ge=1, le=500)):
     """Legacy endpoint - returns full document data. Use /documents for optimized list."""
-    docs = await db.documents.find({}, {"_id": 0, "password_hash": 0}).sort("created_at", -1).to_list(limit)
+    raise HTTPException(410, "Use the paginated document list")
+    docs = []
     return [DocumentResponse(**d) for d in docs]
 
 
@@ -172,6 +198,8 @@ async def get_document(doc_id: str):
     doc = await db.documents.find_one({"id": doc_id}, {"_id": 0, "password_hash": 0})
     if not doc:
         raise HTTPException(404, "Document not found")
+    doc["image_url"] = doc_image_url(doc) or None
+    doc["image_thumbnail_url"] = doc_thumbnail_url(doc) or None
     return DocumentResponse(**doc)
 
 
@@ -190,11 +218,10 @@ async def update_document(doc_id: str, updates: DocumentUpdate):
 
 
 @router.delete("/documents/{doc_id}")
-async def delete_document(doc_id: str):
-    result = await db.documents.delete_one({"id": doc_id})
-    if result.deleted_count == 0:
-        raise HTTPException(404, "Document not found")
-    return {"message": "Deleted"}
+async def delete_document(doc_id: str, confirmation: ConfirmDeletion):
+    if confirmation.scope != "document" or confirmation.document_id != doc_id:
+        raise HTTPException(400, "Confirmation does not match the selected document")
+    return await schedule_deletion(confirmation, principal.get())
 
 # ── Password Protection ────────────────────────────────────────────────────
 
@@ -307,8 +334,8 @@ async def request_comment(doc_id: str, request: CommentRequest, background_tasks
         'comment_request',
         {
             'reviewer_name': request.reviewer_name,
-            'requester_name': request.requester_name,
-            'requester_email': request.requester_email,
+            'requester_name': principal.get().get('name', ''),
+            'requester_email': principal.get()['email'],
             'document_title': doc.get('title', 'Untitled'),
             'message': request.message,
             'action_url': f"{APP_URL}/document/{doc_id}"
@@ -409,8 +436,8 @@ async def request_signature(doc_id: str, request: SignatureRequest, background_t
         'signature_request',
         {
             'signer_name': request.signer_name,
-            'requester_name': request.requester_name,
-            'requester_email': request.requester_email,
+            'requester_name': principal.get().get('name', ''),
+            'requester_email': principal.get()['email'],
             'document_title': doc.get('title', 'Untitled'),
             'message': request.message,
             'action_url': f"{APP_URL}/sign/{doc_id}"
@@ -428,6 +455,8 @@ async def share_document(doc_id: str, request: ShareDocumentRequest, background_
     if not doc:
         raise HTTPException(404, "Document not found")
     
+    from sharing import create_read_grant
+    grant_id = await create_read_grant(doc_id, principal.get(), request.recipient_email)
     # Send email via Resend
     background_tasks.add_task(
         send_email,
@@ -435,15 +464,15 @@ async def share_document(doc_id: str, request: ShareDocumentRequest, background_
         'document_shared',
         {
             'recipient_name': request.recipient_name,
-            'sender_name': request.sender_name,
-            'sender_email': request.sender_email,
+            'sender_name': principal.get().get('name', ''),
+            'sender_email': principal.get()['email'],
             'document_title': doc.get('title', 'Untitled'),
             'message': request.message,
             'action_url': f"{APP_URL}/document/{doc_id}"
         }
     )
     
-    return {"message": f"Document shared with {request.recipient_email}"}
+    return {"message": f"Document shared with {request.recipient_email}", "grant_id": grant_id, "permission": "read", "expires_in_days": 7}
 
 # ── Business Card Scanner ──────────────────────────────────────────────────
 
@@ -457,7 +486,7 @@ async def export_document(doc_id: str, format: str = Query("pdf")):
     fmt = format.lower().lstrip('.')
     try:
         # Delegate to exports.generate_export — handles all 18+ formats.
-        data, mime = generate_export(doc, fmt)
+        data, mime = await asyncio.to_thread(generate_export, doc, fmt)
     except KeyError:
         raise HTTPException(400, f"Unsupported format: {fmt}. Supported: pdf, docx, pptx, xlsx, txt, html, json, md, jpg, png, tiff, bmp, webp, svg, epub, mobi")
     except HTTPException:
@@ -476,14 +505,14 @@ async def export_document(doc_id: str, format: str = Query("pdf")):
 @router.post("/documents/search")
 async def advanced_search(request: AdvancedSearchRequest):
     """Advanced document search with filters"""
-    query = {}
+    query = {"is_locked": {"$ne": True}, "is_encrypted": {"$ne": True}}
     
     # Text search
     if request.query:
         query["$or"] = [
-            {"title": {"$regex": request.query, "$options": "i"}},
-            {"raw_text": {"$regex": request.query, "$options": "i"}},
-            {"summary": {"$regex": request.query, "$options": "i"}},
+            {"title": {"$regex": re.escape(request.query[:200]), "$options": "i"}},
+            {"raw_text": {"$regex": re.escape(request.query[:200]), "$options": "i"}},
+            {"summary": {"$regex": re.escape(request.query[:200]), "$options": "i"}},
         ]
     
     # Tag filter
@@ -501,7 +530,7 @@ async def advanced_search(request: AdvancedSearchRequest):
             date_query["$gte"] = datetime.fromisoformat(request.date_from.replace("Z", "+00:00"))
         if request.date_to:
             date_query["$lte"] = datetime.fromisoformat(request.date_to.replace("Z", "+00:00"))
-        query["scannedAt"] = date_query
+        query["created_at"] = date_query
     
     # Password filter
     if request.has_password is not None:
@@ -528,8 +557,11 @@ async def advanced_search(request: AdvancedSearchRequest):
     
     # Execute query with pagination
     skip = (request.page - 1) * request.limit
-    cursor = db.documents.find(query, {"_id": 1, "title": 1, "tags": 1, "scannedAt": 1, "category": 1})
-    cursor = cursor.sort(request.sort_by, sort_direction).skip(skip).limit(request.limit)
+    cursor = db.documents.find(query, {"_id": 1, "id": 1, "title": 1, "tags": 1, "created_at": 1, "category": 1})
+    sort_field = "created_at" if request.sort_by == "scannedAt" else request.sort_by
+    if sort_field not in {"created_at", "title", "document_type"}:
+        raise HTTPException(422, "Unsupported sort field")
+    cursor = cursor.sort(sort_field, sort_direction).skip(skip).limit(request.limit)
     
     docs = await cursor.to_list(length=request.limit)
     total = await db.documents.count_documents(query)
@@ -538,11 +570,11 @@ async def advanced_search(request: AdvancedSearchRequest):
     results = []
     for doc in docs:
         results.append({
-            "id": str(doc["_id"]),
+            "id": doc["id"],
             "title": doc.get("title", "Untitled"),
             "tags": doc.get("tags", []),
             "category": doc.get("category"),
-            "scannedAt": doc.get("scannedAt").isoformat() if doc.get("scannedAt") else None,
+            "scannedAt": doc.get("created_at").isoformat() if doc.get("created_at") else None,
         })
     
     return {
@@ -560,3 +592,12 @@ BETA_VERSION = "1.0.0-beta"
 # ── Feedback System ───────────────────────────────────────────────────────
 
 
+
+
+@router.delete("/documents/{doc_id}/shares/{grant_id}")
+async def revoke_share(doc_id: str, grant_id: str):
+    from db import db as raw_db
+    result = await raw_db.document_grants.update_one({"_id": grant_id, "document_id": doc_id, "owner_id": principal.get()['user_id']}, {"$set": {"revoked": True}})
+    if not result.matched_count:
+        raise HTTPException(404, "Share not found")
+    return {"message": "Share revoked"}

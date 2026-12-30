@@ -7,7 +7,10 @@ import logging
 import stripe
 from datetime import datetime, timezone
 from typing import Optional, Dict, List
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field
+from typing import Literal
+import asyncio
+from datetime import timedelta
 from fastapi import APIRouter, HTTPException, Request, Depends, Header
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
@@ -24,7 +27,7 @@ STRIPE_WEBHOOK_SECRET = os.environ.get('STRIPE_WEBHOOK_SECRET', '').strip()
 APP_ENV = os.environ.get('APP_ENV', 'production').lower()  # 'development' allows the placeholder
 
 if not STRIPE_SECRET_KEY:
-    if APP_ENV == 'development':
+    if APP_ENV == 'development' or os.environ.get('BILLING_ENABLED', 'false') != 'true':
         # Build the dev-mode placeholder programmatically so the literal
         # token never appears in source (gitleaks' stripe-access-token rule
         # matches `sk_test_<10+ alphanumeric chars>` as a single token —
@@ -143,9 +146,9 @@ class SubscriptionTier(BaseModel):
     per_seat: bool = False
 
 class CreateSubscriptionRequest(BaseModel):
-    tier: str  # plus, pro, business
-    billing_period: str  # monthly, annual
-    seats: int = 1
+    tier: Literal["plus", "pro", "business"]
+    billing_period: Literal["monthly", "annual"]
+    seats: int = Field(default=1, ge=1, le=100)
 
 class UpdateSubscriptionRequest(BaseModel):
     tier: Optional[str] = None
@@ -173,11 +176,8 @@ class PaymentSheetResponse(BaseModel):
 # ── Helper Functions ────────────────────────────────────────────────────────
 
 def get_db():
-    """Get database instance"""
-    from motor.motor_asyncio import AsyncIOMotorClient
-    mongo_url = os.environ.get('MONGO_URL', 'mongodb://localhost:27017')
-    client = AsyncIOMotorClient(mongo_url)
-    return client[os.environ.get('DB_NAME', 'docscan')]
+    from db import get_db as shared_database
+    return shared_database()
 
 async def get_or_create_stripe_customer(user: Dict, idempotency_key: Optional[str] = None) -> str:
     """Get or create Stripe customer for user.
@@ -270,7 +270,7 @@ async def get_subscription_tiers():
             "recommended": tier_data.get("recommended", False),
             "per_seat": tier_data.get("per_seat", False)
         })
-    return {"tiers": tiers}
+    return {"tiers": tiers, "purchases_available": os.environ.get("BILLING_ENABLED", "false") == "true"}
 
 @subscription_router.post("/create-payment-sheet")
 async def create_payment_sheet(
@@ -331,82 +331,34 @@ async def create_payment_sheet(
         raise HTTPException(400, str(e))
 
 @subscription_router.post("/create")
-async def create_subscription(
-    data: CreateSubscriptionRequest,
-    user: Dict = Depends(require_auth)
-):
-    """Create a new subscription"""
-    db = get_db()
-    
-    # Check for existing active subscription
-    existing = await db.subscriptions.find_one({
-        "user_id": user["user_id"],
-        "status": {"$in": ["active", "trialing"]}
-    })
-    
+async def create_subscription(data: CreateSubscriptionRequest, user: Dict = Depends(require_auth)):
+    if user.get("deletion_pending"):
+        raise HTTPException(409, "Account deletion is in progress")
+    existing = await get_db().subscriptions.find_one({"user_id": user["user_id"], "status": {"$in": ["active", "trialing"]}})
     if existing:
-        raise HTTPException(400, "You already have an active subscription. Please cancel it first or upgrade.")
-    
-    try:
-        customer_id = await get_or_create_stripe_customer(user)
-        price_id = get_price_id(data.tier, data.billing_period)
-        
-        # Calculate quantity for per-seat pricing
-        quantity = data.seats if SUBSCRIPTION_TIERS[data.tier].get("per_seat") else 1
-        
-        # Create subscription
-        subscription = stripe.Subscription.create(
-            customer=customer_id,
-            items=[{"price": price_id, "quantity": quantity}],
-            payment_behavior="default_incomplete",
-            payment_settings={"save_default_payment_method": "on_subscription"},
-            expand=["latest_invoice.payment_intent"],
-            metadata={
-                "user_id": user["user_id"],
-                "tier": data.tier,
-                "seats": str(data.seats)
-            }
-        )
-        
-        # Store subscription in database
-        tier_data = SUBSCRIPTION_TIERS[data.tier]
-        amount = tier_data["monthly_price"] if data.billing_period == "monthly" else tier_data["annual_price"]
-        
-        sub_doc = {
-            "user_id": user["user_id"],
-            "stripe_subscription_id": subscription.id,
-            "stripe_customer_id": customer_id,
-            "tier": data.tier,
-            "billing_period": data.billing_period,
-            "status": subscription.status,
-            "seats": data.seats,
-            "amount": amount * quantity,
-            "currency": "usd",
-            "current_period_start": datetime.fromtimestamp(subscription.current_period_start, timezone.utc),
-            "current_period_end": datetime.fromtimestamp(subscription.current_period_end, timezone.utc),
-            "cancel_at_period_end": False,
-            "created_at": datetime.now(timezone.utc),
-            "updated_at": datetime.now(timezone.utc)
-        }
-        
-        await db.subscriptions.insert_one(sub_doc)
-        
-        # Update user's subscription tier
-        await db.users.update_one(
-            {"user_id": user["user_id"]},
-            {"$set": {"subscription_tier": data.tier, "updated_at": datetime.now(timezone.utc)}}
-        )
-        
-        return {
-            "subscription_id": subscription.id,
-            "status": subscription.status,
-            "client_secret": subscription.latest_invoice.payment_intent.client_secret if subscription.latest_invoice else None,
-            "tier": data.tier,
-            "billing_period": data.billing_period
-        }
-        
-    except stripe.error.StripeError as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(409, "An active subscription already exists")
+    customer_id = await get_or_create_stripe_customer(user, idempotency_key=f"customer:{user['user_id']}")
+    price_id = get_price_id(data.tier, data.billing_period)
+    app_url = os.environ.get("APP_URL", "https://docscanpro.app").rstrip("/")
+    # Reuse a stored Checkout Session only while it is open; retrying cannot
+    # create duplicate subscriptions and a completed session is never reopened.
+    intent_id = f"{user['user_id']}:{data.tier}:{data.billing_period}:{data.seats}"
+    db = get_db()
+    from pymongo import ReturnDocument
+    intent = await db.checkout_intents.find_one_and_update(
+        {"_id": intent_id}, {"$setOnInsert": {"nonce": __import__('uuid').uuid4().hex, "user_id": user["user_id"]}}, upsert=True, return_document=ReturnDocument.AFTER)
+    session = await asyncio.to_thread(stripe.checkout.Session.create,
+        mode="subscription", customer=customer_id,
+        client_reference_id=user["user_id"],
+        line_items=[{"price": price_id, "quantity": data.seats if SUBSCRIPTION_TIERS[data.tier].get("per_seat") else 1}],
+        subscription_data={"metadata": {"user_id": user["user_id"], "tier": data.tier, "billing_period": data.billing_period, "seats": str(data.seats)}},
+        success_url=f"{app_url}/subscription?checkout=success",
+        cancel_url=f"{app_url}/subscription?checkout=cancelled",
+        idempotency_key=f"checkout:{intent_id}:{intent['nonce']}")
+    if session.status != "open":
+        await db.checkout_intents.delete_one({"_id": intent_id, "nonce": intent["nonce"]})
+        raise HTTPException(409, "Previous checkout has finished; refresh your subscription and retry if necessary")
+    return {"url": session.url, "status": "pending_payment"}
 
 @subscription_router.get("/current")
 async def get_current_subscription(user: Dict = Depends(require_auth)):
@@ -549,6 +501,7 @@ async def upgrade_subscription(
                 "price": price_id,
                 "quantity": quantity
             }],
+            metadata={"user_id": user["user_id"], "tier": new_tier, "billing_period": new_billing, "seats": str(new_seats)},
             proration_behavior="always_invoice"
         )
         
@@ -567,10 +520,7 @@ async def upgrade_subscription(
             }}
         )
         
-        await db.users.update_one(
-            {"user_id": user["user_id"]},
-            {"$set": {"subscription_tier": new_tier}}
-        )
+        await reconcile_subscription(db, subscription["stripe_subscription_id"])
         
         return {
             "message": "Subscription updated successfully",
@@ -672,46 +622,58 @@ async def handle_stripe_webhook(request: Request):
         raise HTTPException(400, "Invalid signature")
 
     db = get_db()
-
-    # Idempotency: short-circuit if we've already seen this event_id.
-    # The insert below has a unique index on event_id so concurrent retries
-    # also fail-safe at the DB level.
-    existing = await db.stripe_events.find_one({"event_id": event["id"]}, {"_id": 0})
-    if existing:
-        logger.info("Stripe webhook %s already processed at %s; skipping",
-                    event["id"], existing.get("processed_at"))
-        return {"status": "duplicate", "event_id": event["id"]}
-
-    event_data = event["data"]["object"]
-
-    # Process events
-    if event["type"] == "customer.subscription.created":
-        await handle_subscription_created(db, event_data)
-    elif event["type"] == "customer.subscription.updated":
-        await handle_subscription_updated(db, event_data)
-    elif event["type"] == "customer.subscription.deleted":
-        await handle_subscription_deleted(db, event_data)
-    elif event["type"] == "invoice.payment_succeeded":
-        await handle_invoice_paid(db, event_data)
-    elif event["type"] == "invoice.payment_failed":
-        await handle_invoice_failed(db, event_data)
-
-    # Log event — wrapped in try/except so a duplicate-index error from a
-    # concurrent retry still returns 200 to Stripe (otherwise Stripe will
-    # keep retrying forever).
+    from pymongo import ReturnDocument
+    from pymongo.errors import DuplicateKeyError
+    timestamp = datetime.now(timezone.utc)
+    # Insert before side effects; the unique index is created at startup.
     try:
-        await db.stripe_events.insert_one({
-            "event_id": event["id"],
-            "type": event["type"],
-            "data": event_data,
-            "processed_at": datetime.now(timezone.utc),
-        })
-    except Exception as e:
-        # Duplicate-key from a concurrent retry is expected; log + continue.
-        if "duplicate key" not in str(e).lower():
-            logger.warning("Failed to log Stripe event %s: %s", event["id"], e)
-
+        await db.stripe_events.insert_one({"event_id": event["id"], "type": event["type"], "status": "pending"})
+    except DuplicateKeyError:
+        pass
+    claim = await db.stripe_events.find_one_and_update(
+        {"event_id": event["id"], "status": {"$ne": "completed"}, "$or": [{"lease_until": {"$lt": timestamp}}, {"lease_until": {"$exists": False}}]},
+        {"$set": {"status": "processing", "lease_until": timestamp + timedelta(minutes=5)}}, return_document=ReturnDocument.AFTER)
+    if not claim:
+        existing = await db.stripe_events.find_one({"event_id": event["id"]})
+        if existing and existing.get("status") == "completed":
+            return {"status": "duplicate"}
+        raise HTTPException(503, "Event processing is already in progress; retry later")
+    try:
+        obj = event["data"]["object"]
+        subscription_id = obj.get("id") if event["type"].startswith("customer.subscription.") else obj.get("subscription")
+        if not subscription_id:
+            subscription_id = obj.get("parent", {}).get("subscription_details", {}).get("subscription")
+        if subscription_id:
+            await reconcile_subscription(db, subscription_id)
+        await db.stripe_events.update_one({"event_id": event["id"]}, {"$set": {"status": "completed", "processed_at": datetime.now(timezone.utc)}, "$unset": {"lease_until": ""}})
+    except Exception:
+        await db.stripe_events.update_one({"event_id": event["id"]}, {"$set": {"status": "pending"}, "$unset": {"lease_until": ""}})
+        raise HTTPException(503, "Billing update could not be completed; retry later")
     return {"status": "success"}
+
+
+async def reconcile_subscription(db, subscription_id):
+    # Fetch current provider state instead of replaying potentially stale events.
+    current = await asyncio.to_thread(stripe.Subscription.retrieve, subscription_id)
+    metadata = current.get("metadata", {})
+    user_id, tier = metadata.get("user_id"), metadata.get("tier")
+    if not user_id or tier not in SUBSCRIPTION_TIERS:
+        raise ValueError("Subscription metadata is missing")
+    user = await db.users.find_one({"user_id": user_id, "stripe_customer_id": current["customer"]})
+    if not user:
+        # Deleted identities must never be recreated by delayed billing events.
+        return
+    first_item = current.get("items", {}).get("data", [{}])[0]
+    end = current.get("current_period_end") or first_item.get("current_period_end")
+    start = current.get("current_period_start") or first_item.get("current_period_start")
+    await db.subscriptions.update_one({"stripe_subscription_id": subscription_id}, {"$set": {
+        "user_id": user_id, "stripe_customer_id": current["customer"], "tier": tier, "status": current["status"],
+        "billing_period": metadata.get("billing_period", "monthly"), "seats": int(metadata.get("seats", 1)),
+        "current_period_start": datetime.fromtimestamp(start, timezone.utc) if start else datetime.now(timezone.utc),
+        "current_period_end": datetime.fromtimestamp(end, timezone.utc) if end else datetime.now(timezone.utc),
+        "cancel_at_period_end": current.get("cancel_at_period_end", False), "amount": first_item.get("price", {}).get("unit_amount", 0), "currency": current.get("currency", "usd"),
+        "updated_at": datetime.now(timezone.utc)}}, upsert=True)
+    await db.users.update_one({"user_id": user_id}, {"$set": {"subscription_tier": tier if current["status"] in {"active", "trialing"} else None}})
 
 async def handle_subscription_created(db, subscription):
     """Handle new subscription"""
@@ -768,3 +730,4 @@ async def handle_invoice_failed(db, invoice):
 
 # Export
 __all__ = ['subscription_router', 'SUBSCRIPTION_TIERS']
+
